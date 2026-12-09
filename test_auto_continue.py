@@ -1,0 +1,150 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import auto_continue
+
+
+class FakeAccessible:
+    def __init__(self, role, name):
+        self.role = role
+        self.name = name
+
+    def getRoleName(self):
+        return self.role
+
+
+class QueueTests(unittest.TestCase):
+    def test_load_queue_resolves_attachment_and_changes_fingerprint(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            attachment = root / "reference.txt"
+            manifest = root / "pending.json"
+            attachment.write_text("first", encoding="utf-8")
+            manifest.write_text(
+                json.dumps({"message": "Review this", "attachments": [str(attachment)]}),
+                encoding="utf-8",
+            )
+
+            first = auto_continue.load_queue(manifest)
+            attachment.write_text("changed size", encoding="utf-8")
+            second = auto_continue.load_queue(manifest)
+
+            self.assertEqual(first["attachments"], [attachment.resolve()])
+            self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+
+    def test_load_queue_rejects_missing_attachment(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manifest = Path(temporary_directory) / "pending.json"
+            manifest.write_text(
+                json.dumps({"message": "", "attachments": ["missing.pdf"]}),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "does not exist"):
+                auto_continue.load_queue(manifest)
+
+    def test_load_queue_returns_none_when_manifest_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            self.assertIsNone(auto_continue.load_queue(Path(temporary_directory) / "missing.json"))
+
+    def test_archive_queue_preserves_a_manifest_changed_after_loading(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            manifest = Path(temporary_directory) / "pending.json"
+            manifest.write_text(json.dumps({"message": "Original"}), encoding="utf-8")
+            queue = auto_continue.load_queue(manifest)
+            manifest.write_text(json.dumps({"message": "Updated"}), encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                auto_continue.archive_queue(queue)
+
+            self.assertTrue(manifest.exists())
+
+    def test_confirmed_queue_sends_new_message_instead_of_continue(self):
+        queue = {"message": "Do this next", "attachments": [], "fingerprint": "stable"}
+        arguments = [
+            "auto_continue.py",
+            "--once",
+            "--queue-file",
+            "pending.json",
+        ]
+        with patch("sys.argv", arguments), \
+                patch.object(auto_continue, "scan", return_value="READY"), \
+                patch.object(auto_continue, "load_queue", return_value=queue), \
+                patch.object(auto_continue, "confirm_queue", return_value=True), \
+                patch.object(auto_continue, "perform", return_value="SENT") as perform, \
+                patch.object(auto_continue, "archive_queue") as archive:
+            result = auto_continue.main()
+
+        self.assertEqual(result, 0)
+        perform.assert_called_once_with("send", queue, False)
+        archive.assert_called_once_with(queue)
+
+    def test_declined_queue_never_falls_back_to_continue(self):
+        queue = {"message": "Do this next", "attachments": [], "fingerprint": "stable"}
+        with patch("sys.argv", ["auto_continue.py", "--once"]), \
+                patch.object(auto_continue, "scan", return_value="READY"), \
+                patch.object(auto_continue, "load_queue", return_value=queue), \
+                patch.object(auto_continue, "confirm_queue", return_value=False), \
+                patch.object(auto_continue, "perform") as perform, \
+                patch.object(auto_continue, "archive_queue") as archive:
+            result = auto_continue.main()
+
+        self.assertEqual(result, 0)
+        perform.assert_not_called()
+        archive.assert_not_called()
+
+    def test_queue_changed_during_confirmation_is_not_sent(self):
+        queue = {"message": "Original", "attachments": [], "fingerprint": "first"}
+        changed_queue = {"message": "Updated", "attachments": [], "fingerprint": "second"}
+        with patch("sys.argv", ["auto_continue.py", "--once"]), \
+                patch.object(auto_continue, "scan", return_value="READY"), \
+                patch.object(auto_continue, "load_queue", side_effect=[queue, changed_queue]), \
+                patch.object(auto_continue, "confirm_queue", return_value=True), \
+                patch.object(auto_continue, "perform") as perform, \
+                patch.object(auto_continue, "archive_queue") as archive:
+            result = auto_continue.main()
+
+        self.assertEqual(result, 0)
+        perform.assert_not_called()
+        archive.assert_not_called()
+
+    def test_missing_queue_keeps_automatic_continue_behavior(self):
+        with patch("sys.argv", ["auto_continue.py", "--once"]), \
+                patch.object(auto_continue, "scan", return_value="READY"), \
+                patch.object(auto_continue, "load_queue", return_value=None), \
+                patch.object(auto_continue, "perform", return_value="CLICKED") as perform, \
+                patch.object(auto_continue, "archive_queue") as archive:
+            result = auto_continue.main()
+
+        self.assertEqual(result, 0)
+        perform.assert_called_once_with("continue", None, False)
+        archive.assert_not_called()
+
+    def test_dry_run_never_loads_or_sends_queue(self):
+        with patch("sys.argv", ["auto_continue.py", "--once", "--dry-run"]), \
+                patch.object(auto_continue, "scan", return_value="READY"), \
+                patch.object(auto_continue, "load_queue") as load_queue, \
+                patch.object(auto_continue, "perform") as perform:
+            result = auto_continue.main()
+
+        self.assertEqual(result, 0)
+        load_queue.assert_not_called()
+        perform.assert_not_called()
+
+
+class LinuxAccessibilityTests(unittest.TestCase):
+    def test_composer_must_be_unique(self):
+        composer = FakeAccessible("text", "Write a message…")
+        self.assertIs(auto_continue.find_linux_composer([composer]), composer)
+
+        with self.assertRaisesRegex(RuntimeError, "found 2"):
+            auto_continue.find_linux_composer(
+                [composer, FakeAccessible("entry", "message")]
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

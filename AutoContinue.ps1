@@ -3,7 +3,11 @@ param(
     [ValidateRange(1, 3600)]
     [int] $CheckIntervalSeconds = 30,
 
-    [switch] $Once
+    [switch] $Once,
+
+    [switch] $Inspect,
+
+    [string] $QueueFile = (Join-Path $PSScriptRoot 'queue\pending.json')
 )
 
 Set-StrictMode -Version Latest
@@ -78,6 +82,522 @@ function Get-StatusElements {
     }
 }
 
+function Get-ClaudeUiElements {
+    param([System.Windows.Automation.AutomationElement] $Window)
+
+    $pending = New-Object 'System.Collections.Generic.Stack[System.Windows.Automation.AutomationElement]'
+    $pending.Push($Window)
+    $visited = 0
+
+    while ($pending.Count -gt 0 -and $visited -lt 10000) {
+        $element = $pending.Pop()
+        $visited++
+        $element
+
+        try {
+            $child = $script:Walker.GetFirstChild($element)
+            while ($null -ne $child) {
+                $pending.Push($child)
+                $child = $script:Walker.GetNextSibling($child)
+            }
+        }
+        catch {
+            Write-Verbose "Could not enumerate a Claude UI element: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Show-ClaudeUiInspection {
+    param([System.Windows.Automation.AutomationElement] $Window)
+
+    $visited = 0
+    $displayed = 0
+    $safeNames = @(
+        'Continue',
+        'Send',
+        'Send message',
+        'Files',
+        'Add files, connectors, and more',
+        'Add files',
+        'Attach files',
+        'Upload file',
+        'Upload files',
+        'Write a message...',
+        'Write a message',
+        'File name:',
+        'Open',
+        'Cancel'
+    )
+
+    foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
+        if ($displayed -ge 600) {
+            break
+        }
+        $visited++
+        try {
+            $current = $element.Current
+            $controlType = $current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+            $name = $current.Name
+
+            if ($controlType -notin @('Window', 'Button', 'Edit', 'Document', 'MenuItem', 'ComboBox')) {
+                continue
+            }
+            if ($controlType -in @('Button', 'MenuItem', 'ComboBox') -and $safeNames -notcontains $name) {
+                continue
+            }
+            if ($controlType -eq 'Document' -and $current.AutomationId -ne 'RootWebArea') {
+                continue
+            }
+            if ($controlType -eq 'Window') {
+                $safeName = '[Claude window]'
+            }
+            elseif ($safeNames -contains $name) {
+                $safeName = $name
+            }
+            elseif ([string]::IsNullOrWhiteSpace($name)) {
+                $safeName = '[no name]'
+            }
+            else {
+                $safeName = '[name omitted]'
+            }
+
+            $patterns = New-Object 'System.Collections.Generic.List[string]'
+            $patternChecks = @(
+                @{ Name = 'Value'; Pattern = [System.Windows.Automation.ValuePattern]::Pattern },
+                @{ Name = 'Invoke'; Pattern = [System.Windows.Automation.InvokePattern]::Pattern },
+                @{ Name = 'Text'; Pattern = [System.Windows.Automation.TextPattern]::Pattern },
+                @{ Name = 'SelectionItem'; Pattern = [System.Windows.Automation.SelectionItemPattern]::Pattern }
+            )
+            foreach ($patternCheck in $patternChecks) {
+                $patternObject = $null
+                if ($element.TryGetCurrentPattern($patternCheck.Pattern, [ref]$patternObject)) {
+                    $patterns.Add($patternCheck.Name)
+                }
+            }
+
+            $patternText = if ($patterns.Count -gt 0) { $patterns -join ',' } else { '-' }
+            Write-Host ("{0}{1} | type={2} | name={3} | enabled={4} | class={5} | id={6} | patterns={7}" -f
+                '',
+                $visited,
+                $controlType,
+                $safeName,
+                $current.IsEnabled,
+                $current.ClassName,
+                $current.AutomationId,
+                $patternText
+            )
+            $displayed++
+        }
+        catch {
+            Write-Verbose "Could not inspect a Claude UI element: $($_.Exception.Message)"
+        }
+    }
+
+    if ($visited -ge 10000 -or $displayed -ge 600) {
+        Write-Host 'Inspection output truncated for safety.'
+    }
+}
+
+function Get-QueuedInput {
+    param([string] $Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        $queue = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    }
+    catch {
+        throw "Could not read the queue file '$Path' as JSON: $($_.Exception.Message)"
+    }
+
+    if ($null -eq $queue -or $null -eq $queue.PSObject) {
+        throw "The queue file '$Path' must contain a JSON object."
+    }
+
+    $messageProperty = $queue.PSObject.Properties['message']
+    $message = if ($null -ne $messageProperty -and $null -ne $messageProperty.Value) {
+        [string] $messageProperty.Value
+    }
+    else {
+        ''
+    }
+    $attachments = @()
+    $attachmentsProperty = $queue.PSObject.Properties['attachments']
+    if ($null -ne $attachmentsProperty -and $null -ne $attachmentsProperty.Value) {
+        $attachments = @($attachmentsProperty.Value | ForEach-Object { [string] $_ })
+    }
+    if ([string]::IsNullOrWhiteSpace($message) -and $attachments.Count -eq 0) {
+        throw "The queue file '$Path' must contain a non-empty message or at least one attachment."
+    }
+
+    $resolvedAttachments = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($attachment in $attachments) {
+        if ([string]::IsNullOrWhiteSpace($attachment)) {
+            throw "The queue file '$Path' contains an empty attachment path."
+        }
+        try {
+            $resolved = Resolve-Path -LiteralPath $attachment -ErrorAction Stop
+        }
+        catch {
+            throw "Queued attachment does not exist: '$attachment'."
+        }
+        if (-not (Test-Path -LiteralPath $resolved.Path -PathType Leaf)) {
+            throw "Queued attachment is not a file: '$attachment'."
+        }
+        $resolvedAttachments.Add($resolved.Path)
+    }
+
+    $attachmentFingerprintParts = foreach ($attachmentPath in $resolvedAttachments) {
+        $file = Get-Item -LiteralPath $attachmentPath
+        '{0}|{1}|{2}' -f $attachmentPath, $file.Length, $file.LastWriteTimeUtc.Ticks
+    }
+    $fingerprintInput = $message + "`n" + ($attachmentFingerprintParts -join "`n")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($fingerprintInput)
+        $fingerprint = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+    }
+    finally {
+        $sha.Dispose()
+    }
+
+    return [pscustomobject]@{
+        Path = (Resolve-Path -LiteralPath $Path).Path
+        Message = $message
+        Attachments = @($resolvedAttachments.ToArray())
+        Fingerprint = $fingerprint
+    }
+}
+
+function Find-ClaudeElement {
+    param(
+        [System.Windows.Automation.AutomationElement] $Window,
+        [System.Windows.Automation.ControlType] $ControlType,
+        [string[]] $Names,
+        [string] $AutomationId,
+        [string] $ClassName
+    )
+
+    $matches = @(
+        foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
+            try {
+                $current = $element.Current
+                if ($current.ControlType -ne $ControlType) {
+                    continue
+                }
+                if ($current.IsOffscreen) {
+                    continue
+                }
+                if ($Names.Count -gt 0 -and $current.Name -notin $Names) {
+                    continue
+                }
+                if (-not [string]::IsNullOrEmpty($AutomationId) -and $current.AutomationId -ne $AutomationId) {
+                    continue
+                }
+                if (-not [string]::IsNullOrEmpty($ClassName) -and $current.ClassName -notlike $ClassName) {
+                    continue
+                }
+                $element
+            }
+            catch {
+                Write-Verbose "Could not check a Claude UI element: $($_.Exception.Message)"
+            }
+        }
+    )
+    return $matches
+}
+
+function Get-AccessiblePattern {
+    param(
+        [System.Windows.Automation.AutomationElement] $Element,
+        [System.Windows.Automation.AutomationPattern] $Pattern
+    )
+
+    $patternObject = $null
+    if (-not $Element.TryGetCurrentPattern($Pattern, [ref]$patternObject)) {
+        return $null
+    }
+    return $patternObject
+}
+
+function Invoke-ClaudeControl {
+    param([System.Windows.Automation.AutomationElement] $Element)
+
+    if (-not $Element.Current.IsEnabled) {
+        throw "The requested Claude control '$($Element.Current.Name)' is disabled."
+    }
+
+    $invokePattern = Get-AccessiblePattern -Element $Element -Pattern ([System.Windows.Automation.InvokePattern]::Pattern)
+    if ($null -ne $invokePattern) {
+        $invokePattern.Invoke()
+        return
+    }
+
+    if ($Element.Current.ControlType -notin @(
+        [System.Windows.Automation.ControlType]::Button,
+        [System.Windows.Automation.ControlType]::MenuItem
+    )) {
+        throw "Claude control '$($Element.Current.Name)' has no supported activation pattern."
+    }
+
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $Element.SetFocus()
+        Start-Sleep -Milliseconds 100
+        $targetRuntimeId = $Element.GetRuntimeId() -join ','
+        $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+        $focusMatchesTarget = $false
+        for ($level = 0; $level -lt 6 -and $null -ne $focused; $level++) {
+            if (($focused.GetRuntimeId() -join ',') -eq $targetRuntimeId) {
+                $focusMatchesTarget = $true
+                break
+            }
+            $focused = $script:Walker.GetParent($focused)
+        }
+        if (-not $focusMatchesTarget) {
+            throw 'The target control did not receive keyboard focus.'
+        }
+        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    }
+    catch {
+        throw "Could not activate Claude control by keyboard: $($_.Exception.Message)"
+    }
+}
+
+function Get-ClaudeComposer {
+    param([System.Windows.Automation.AutomationElement] $Window)
+
+    $composers = @(
+        foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
+            try {
+                $current = $element.Current
+                if ($current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and
+                    $current.AutomationId -eq 'box' -and
+                    $current.ClassName -like '*ProseMirror*' -and
+                    $current.IsEnabled -and
+                    -not $current.IsOffscreen) {
+                    $element
+                }
+            }
+            catch {
+                Write-Verbose "Could not check a Claude composer: $($_.Exception.Message)"
+            }
+        }
+    )
+    if ($composers.Count -ne 1) {
+        throw "Expected one active Claude message composer, found $($composers.Count). No queued message was sent."
+    }
+    return $composers[0]
+}
+
+function Set-ClaudeComposerText {
+    param(
+        [System.Windows.Automation.AutomationElement] $Composer,
+        [string] $Message
+    )
+
+    $valuePattern = Get-AccessiblePattern -Element $Composer -Pattern ([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($null -eq $valuePattern) {
+        throw 'Claude message composer does not expose a writable Value pattern. No queued message was sent.'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($valuePattern.Current.Value)) {
+        throw 'Claude composer already contains a draft. It was left unchanged; queued content was not sent.'
+    }
+    $valuePattern.SetValue($Message)
+}
+
+function Add-QueuedFile {
+    param(
+        [System.Windows.Automation.AutomationElement] $Window,
+        [string] $FilePath
+    )
+
+    $addButtons = @(Find-ClaudeElement -Window $Window `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -Names @('Add files, connectors, and more'))
+    if ($addButtons.Count -ne 1 -or -not $addButtons[0].Current.IsEnabled) {
+        throw "Could not uniquely find the enabled Claude attachment button. No queued message was sent."
+    }
+    Invoke-ClaudeControl -Element $addButtons[0]
+    Start-Sleep -Milliseconds 500
+
+    $menuOptions = @(
+        Find-ClaudeElement -Window $Window `
+            -ControlType ([System.Windows.Automation.ControlType]::MenuItem) `
+            -Names @('Add files', 'Upload file', 'Upload files', 'Attach files')
+        Find-ClaudeElement -Window $Window `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) `
+            -Names @('Add files', 'Upload file', 'Upload files', 'Attach files')
+    )
+    if ($menuOptions.Count -eq 0) {
+        $menuOptions = @(
+            foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
+                try {
+                    $current = $element.Current
+                    if ($current.ControlType -in @(
+                        [System.Windows.Automation.ControlType]::MenuItem,
+                        [System.Windows.Automation.ControlType]::Button
+                    ) -and
+                        $current.Name -ne 'Add files, connectors, and more' -and
+                        $current.Name -match '(?i)(add|upload|attach|choose).{0,30}(file|document)|(file|document).{0,30}(upload|attach)' -and
+                        -not $current.IsOffscreen) {
+                        $element
+                    }
+                }
+                catch {
+                    Write-Verbose "Could not inspect a Claude attachment menu item: $($_.Exception.Message)"
+                }
+            }
+        )
+    }
+    if ($menuOptions.Count -ne 1) {
+        throw "Could not uniquely identify Claude's add-file menu item (found $($menuOptions.Count)). No queued message was sent."
+    }
+    Invoke-ClaudeControl -Element $menuOptions[0]
+
+    $fileDialog = $null
+    $fileNameField = $null
+    $openButton = $null
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        $topWindows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            [System.Windows.Automation.Condition]::TrueCondition
+        )
+        foreach ($topWindow in $topWindows) {
+            try {
+                if ($topWindow.Current.ClassName -ne '#32770' -or
+                    $topWindow.Current.Name -notmatch '^(Open|Choose files)$') {
+                    continue
+                }
+                $fileDialog = $topWindow
+                $edits = @(Find-ClaudeElement -Window $fileDialog `
+                    -ControlType ([System.Windows.Automation.ControlType]::Edit) `
+                    -Names @('File name:', 'File name'))
+                $opens = @(Find-ClaudeElement -Window $fileDialog `
+                    -ControlType ([System.Windows.Automation.ControlType]::Button) `
+                    -Names @('Open'))
+                if ($edits.Count -eq 1 -and $opens.Count -eq 1) {
+                    $fileNameField = $edits[0]
+                    $openButton = $opens[0]
+                    break
+                }
+            }
+            catch {
+                Write-Verbose "Could not inspect a file picker: $($_.Exception.Message)"
+            }
+        }
+        if ($null -ne $fileNameField -and $null -ne $openButton) {
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($null -eq $fileNameField -or $null -eq $openButton) {
+        throw 'Could not identify the Windows file picker controls. No queued message was sent.'
+    }
+
+    $fileNameValue = Get-AccessiblePattern -Element $fileNameField -Pattern ([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($null -eq $fileNameValue) {
+        throw 'Windows file picker does not expose the expected accessible controls. No queued message was sent.'
+    }
+    $fileNameValue.SetValue('"' + $FilePath + '"')
+    $fileDialogRuntimeId = $fileDialog.GetRuntimeId() -join ','
+    Invoke-ClaudeControl -Element $openButton
+
+    $closeDeadline = (Get-Date).AddSeconds(10)
+    $dialogStillOpen = $true
+    while ((Get-Date) -lt $closeDeadline) {
+        $dialogStillOpen = $false
+        $topWindows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            [System.Windows.Automation.Condition]::TrueCondition
+        )
+        foreach ($topWindow in $topWindows) {
+            try {
+                if (($topWindow.GetRuntimeId() -join ',') -eq $fileDialogRuntimeId) {
+                    $dialogStillOpen = $true
+                    break
+                }
+            }
+            catch {
+                Write-Verbose "Could not recheck a top-level window: $($_.Exception.Message)"
+            }
+        }
+        if (-not $dialogStillOpen) {
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($dialogStillOpen) {
+        throw 'The Windows file picker did not close after selecting the attachment. No queued message was sent.'
+    }
+}
+
+function Send-QueuedInput {
+    param(
+        [System.Windows.Automation.AutomationElement] $Window,
+        [pscustomobject] $Queue
+    )
+
+    $composer = Get-ClaudeComposer -Window $Window
+    $composerValue = Get-AccessiblePattern -Element $composer -Pattern ([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($null -eq $composerValue) {
+        throw 'Claude message composer does not expose a readable Value pattern. No queued message was sent.'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($composerValue.Current.Value)) {
+        throw 'Claude composer already contains a draft. It was left unchanged; queued content was not sent.'
+    }
+
+    foreach ($file in $Queue.Attachments) {
+        Add-QueuedFile -Window $Window -FilePath $file
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($Queue.Message)) {
+        Set-ClaudeComposerText -Composer $composer -Message $Queue.Message
+    }
+
+    $sendButtons = @(Find-ClaudeElement -Window $Window `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) `
+        -Names @('Send message', 'Send'))
+    if ($sendButtons.Count -ne 1 -or -not $sendButtons[0].Current.IsEnabled) {
+        throw "Could not uniquely find an enabled Claude send button. Queued content remains in the composer; no send was attempted."
+    }
+    Invoke-ClaudeControl -Element $sendButtons[0]
+}
+
+function Archive-QueueFile {
+    param([string] $Path)
+
+    $queueDirectory = Split-Path -Parent $Path
+    $sentDirectory = Join-Path $queueDirectory 'sent'
+    if (-not (Test-Path -LiteralPath $sentDirectory -PathType Container)) {
+        New-Item -ItemType Directory -Path $sentDirectory -Force | Out-Null
+    }
+    $archiveName = 'pending-{0}-{1}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmssfff'), [guid]::NewGuid().ToString('N')
+    $archivePath = Join-Path $sentDirectory $archiveName
+    Move-Item -LiteralPath $Path -Destination $archivePath -ErrorAction Stop
+    Write-Host "Queued input archived to '$archivePath'."
+}
+
+function Confirm-QueuedInput {
+    param([pscustomobject] $Queue)
+
+    Write-Host ''
+    Write-Host 'A queued follow-up will be sent as a new Claude message (the Continue button will not be clicked):'
+    if (-not [string]::IsNullOrWhiteSpace($Queue.Message)) {
+        Write-Host '--- Queued message ---'
+        Write-Host $Queue.Message
+        Write-Host '----------------------'
+    }
+    foreach ($file in $Queue.Attachments) {
+        Write-Host "Attachment: $file"
+    }
+    $confirmation = Read-Host "Type SEND to confirm; anything else leaves the queue untouched"
+    return $confirmation -ceq 'SEND'
+}
+
 function Find-ContinueButtonForStatus {
     param([System.Windows.Automation.AutomationElement] $StatusElement)
 
@@ -116,7 +636,12 @@ function Find-ContinueButtonForStatus {
 }
 
 function Invoke-AutoContinueCheck {
-    param([bool] $AllowClick = $true)
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [bool] $AllowClick = $true,
+        [string] $QueuePath,
+        [string] $DeclinedQueueFingerprint
+    )
 
     $windows = @(Get-ClaudeWindows)
     if ($windows.Count -eq 0) {
@@ -125,6 +650,9 @@ function Invoke-AutoContinueCheck {
             WindowFound = $false
             NoticePresent = $false
             Clicked = $false
+            QueueSent = $false
+            QueueDeclined = $false
+            QueueFingerprint = $null
         }
     }
 
@@ -138,6 +666,55 @@ function Invoke-AutoContinueCheck {
 
             $button = Find-ContinueButtonForStatus -StatusElement $status
             if ($null -ne $button) {
+                $queue = Get-QueuedInput -Path $QueuePath
+                if ($null -ne $queue) {
+                    if ($queue.Fingerprint -eq $DeclinedQueueFingerprint) {
+                        Write-Host 'Queued follow-up was not confirmed. Waiting without clicking Continue.'
+                        return [pscustomobject]@{
+                            WindowFound = $true
+                            NoticePresent = $true
+                            Clicked = $false
+                            QueueSent = $false
+                            QueueDeclined = $false
+                            QueueFingerprint = $queue.Fingerprint
+                        }
+                    }
+
+                    if (-not (Confirm-QueuedInput -Queue $queue)) {
+                        return [pscustomobject]@{
+                            WindowFound = $true
+                            NoticePresent = $true
+                            Clicked = $false
+                            QueueSent = $false
+                            QueueDeclined = $true
+                            QueueFingerprint = $queue.Fingerprint
+                        }
+                    }
+
+                    if ($PSCmdlet.ShouldProcess('Claude Desktop', 'Send the confirmed queued message and attachments as a new message')) {
+                        Send-QueuedInput -Window $window -Queue $queue
+                        Archive-QueueFile -Path $queue.Path
+                        Write-Host "Queued follow-up sent to Claude at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'). Continue was not clicked."
+                        return [pscustomobject]@{
+                            WindowFound = $true
+                            NoticePresent = $true
+                            Clicked = $false
+                            QueueSent = $true
+                            QueueDeclined = $false
+                            QueueFingerprint = $queue.Fingerprint
+                        }
+                    }
+
+                    return [pscustomobject]@{
+                        WindowFound = $true
+                        NoticePresent = $true
+                        Clicked = $false
+                        QueueSent = $false
+                        QueueDeclined = $true
+                        QueueFingerprint = $queue.Fingerprint
+                    }
+                }
+
                 $windowName = $window.Current.Name
                 if ($PSCmdlet.ShouldProcess($windowName, 'Click the enabled Continue button beside the usage-limit notice')) {
                     $pattern = $button.GetCurrentPattern(
@@ -149,6 +726,9 @@ function Invoke-AutoContinueCheck {
                         WindowFound = $true
                         NoticePresent = $true
                         Clicked = $true
+                        QueueSent = $false
+                        QueueDeclined = $false
+                        QueueFingerprint = $null
                     }
                 }
             }
@@ -169,25 +749,55 @@ function Invoke-AutoContinueCheck {
         WindowFound = $true
         NoticePresent = $noticePresent
         Clicked = $false
+        QueueSent = $false
+        QueueDeclined = $false
+        QueueFingerprint = $null
     }
 }
 
+if ($Inspect) {
+    $windows = @(Get-ClaudeWindows)
+    if ($windows.Count -eq 0) {
+        Write-Host 'Claude window not found. Open Claude Desktop and try again.'
+        exit 1
+    }
+
+    Write-Host 'Inspect mode only reads UI control metadata. It will not click or type.'
+    foreach ($window in $windows) {
+        Show-ClaudeUiInspection -Window $window
+    }
+    exit 0
+}
+
 if ($Once) {
-    Invoke-AutoContinueCheck | Out-Null
+    Invoke-AutoContinueCheck -QueuePath $QueueFile | Out-Null
     exit 0
 }
 
 Write-Host "Watching Claude for an enabled Continue button every $CheckIntervalSeconds seconds. Press Ctrl+C to stop."
 $waitingForNoticeToClear = $false
+$declinedQueueFingerprint = $null
 while ($true) {
-    $result = Invoke-AutoContinueCheck -AllowClick (-not $waitingForNoticeToClear)
-    if ($result.Clicked) {
-        $waitingForNoticeToClear = $true
-        Write-Host 'Monitoring continues; duplicate clicks are disabled until the usage-limit notice clears.'
+    $result = Invoke-AutoContinueCheck `
+        -AllowClick (-not $waitingForNoticeToClear) `
+        -QueuePath $QueueFile `
+        -DeclinedQueueFingerprint $declinedQueueFingerprint
+    if ($result.QueueDeclined) {
+        $declinedQueueFingerprint = $result.QueueFingerprint
+        Write-Host 'Queue left untouched. Change the queue file to request confirmation again.'
     }
-    elseif ($waitingForNoticeToClear -and $result.WindowFound -and -not $result.NoticePresent) {
+
+    if ($result.Clicked -or $result.QueueSent) {
+        $waitingForNoticeToClear = $true
+        $declinedQueueFingerprint = $null
+        Write-Host 'Monitoring continues; additional actions are disabled until the usage-limit notice clears.'
+    }
+    if ($result.WindowFound -and -not $result.NoticePresent) {
+        if ($waitingForNoticeToClear) {
+            Write-Host 'The usage-limit notice cleared. Monitoring is armed for a future pause.'
+        }
         $waitingForNoticeToClear = $false
-        Write-Host 'The usage-limit notice cleared. Monitoring is armed for a future pause.'
+        $declinedQueueFingerprint = $null
     }
 
     Start-Sleep -Seconds $CheckIntervalSeconds
