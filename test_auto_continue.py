@@ -84,7 +84,7 @@ class QueueTests(unittest.TestCase):
 
     def test_declined_queue_never_falls_back_to_continue(self):
         queue = {"message": "Do this next", "attachments": [], "fingerprint": "stable"}
-        with patch("sys.argv", ["auto_continue.py", "--once"]), \
+        with patch("sys.argv", ["auto_continue.py", "--once", "--require-queue-confirmation"]), \
                 patch.object(auto_continue, "scan", return_value="READY"), \
                 patch.object(auto_continue, "load_queue", return_value=queue), \
                 patch.object(auto_continue, "confirm_queue", return_value=False), \
@@ -99,7 +99,7 @@ class QueueTests(unittest.TestCase):
     def test_queue_changed_during_confirmation_is_not_sent(self):
         queue = {"message": "Original", "attachments": [], "fingerprint": "first"}
         changed_queue = {"message": "Updated", "attachments": [], "fingerprint": "second"}
-        with patch("sys.argv", ["auto_continue.py", "--once"]), \
+        with patch("sys.argv", ["auto_continue.py", "--once", "--require-queue-confirmation"]), \
                 patch.object(auto_continue, "scan", return_value="READY"), \
                 patch.object(auto_continue, "load_queue", side_effect=[queue, changed_queue]), \
                 patch.object(auto_continue, "confirm_queue", return_value=True), \
@@ -110,6 +110,35 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result, 0)
         perform.assert_not_called()
         archive.assert_not_called()
+
+    def test_default_queue_confirmation_does_not_prompt(self):
+        queue = {"message": "Do this next", "attachments": [], "fingerprint": "stable"}
+        with patch("sys.argv", ["auto_continue.py", "--once"]), \
+                patch.object(auto_continue, "scan", return_value="READY"), \
+                patch.object(auto_continue, "load_queue", return_value=queue), \
+                patch.object(auto_continue, "confirm_queue", return_value=True) as confirm, \
+                patch.object(auto_continue, "perform", return_value="SENT"), \
+                patch.object(auto_continue, "archive_queue"):
+            result = auto_continue.main()
+
+        self.assertEqual(result, 0)
+        confirm.assert_called_once_with(queue, False)
+
+    def test_confirm_queue_auto_approves_without_input(self):
+        queue = {"message": "Do this next", "attachments": [], "fingerprint": "stable"}
+        with patch("builtins.input") as input_mock:
+            approved = auto_continue.confirm_queue(queue, require_confirmation=False)
+
+        self.assertTrue(approved)
+        input_mock.assert_not_called()
+
+    def test_confirm_queue_manual_mode_requires_send(self):
+        queue = {"message": "Do this next", "attachments": [], "fingerprint": "stable"}
+        with patch("builtins.input", return_value="SEND") as input_mock:
+            approved = auto_continue.confirm_queue(queue, require_confirmation=True)
+
+        self.assertTrue(approved)
+        input_mock.assert_called_once()
 
     def test_missing_queue_keeps_automatic_continue_behavior(self):
         with patch("sys.argv", ["auto_continue.py", "--once"]), \

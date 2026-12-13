@@ -7,6 +7,8 @@ param(
 
     [switch] $Inspect,
 
+    [switch] $RequireQueueConfirmation,
+
     [string] $QueueFile = (Join-Path $PSScriptRoot 'queue\pending.json')
 )
 
@@ -582,7 +584,10 @@ function Archive-QueueFile {
 }
 
 function Confirm-QueuedInput {
-    param([pscustomobject] $Queue)
+    param(
+        [pscustomobject] $Queue,
+        [switch] $RequireConfirmation
+    )
 
     Write-Host ''
     Write-Host 'A queued follow-up will be sent as a new Claude message (the Continue button will not be clicked):'
@@ -593,6 +598,10 @@ function Confirm-QueuedInput {
     }
     foreach ($file in $Queue.Attachments) {
         Write-Host "Attachment: $file"
+    }
+    if (-not $RequireConfirmation) {
+        Write-Host 'Queue approved automatically; sending without a terminal prompt.'
+        return $true
     }
     $confirmation = Read-Host "Type SEND to confirm; anything else leaves the queue untouched"
     return $confirmation -ceq 'SEND'
@@ -640,7 +649,8 @@ function Invoke-AutoContinueCheck {
     param(
         [bool] $AllowClick = $true,
         [string] $QueuePath,
-        [string] $DeclinedQueueFingerprint
+        [string] $DeclinedQueueFingerprint,
+        [switch] $RequireQueueConfirmation
     )
 
     $windows = @(Get-ClaudeWindows)
@@ -680,7 +690,7 @@ function Invoke-AutoContinueCheck {
                         }
                     }
 
-                    if (-not (Confirm-QueuedInput -Queue $queue)) {
+                    if (-not (Confirm-QueuedInput -Queue $queue -RequireConfirmation:$RequireQueueConfirmation)) {
                         return [pscustomobject]@{
                             WindowFound = $true
                             NoticePresent = $true
@@ -770,7 +780,9 @@ if ($Inspect) {
 }
 
 if ($Once) {
-    Invoke-AutoContinueCheck -QueuePath $QueueFile | Out-Null
+    Invoke-AutoContinueCheck `
+        -QueuePath $QueueFile `
+        -RequireQueueConfirmation:$RequireQueueConfirmation | Out-Null
     exit 0
 }
 
@@ -781,7 +793,8 @@ while ($true) {
     $result = Invoke-AutoContinueCheck `
         -AllowClick (-not $waitingForNoticeToClear) `
         -QueuePath $QueueFile `
-        -DeclinedQueueFingerprint $declinedQueueFingerprint
+        -DeclinedQueueFingerprint $declinedQueueFingerprint `
+        -RequireQueueConfirmation:$RequireQueueConfirmation
     if ($result.QueueDeclined) {
         $declinedQueueFingerprint = $result.QueueFingerprint
         Write-Host 'Queue left untouched. Change the queue file to request confirmation again.'

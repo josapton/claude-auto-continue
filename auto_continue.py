@@ -362,7 +362,7 @@ def load_queue(path):
     }
 
 
-def confirm_queue(queue):
+def confirm_queue(queue, require_confirmation=False):
     print("\nA queued follow-up will be sent as a new Claude message (Continue will not be clicked):")
     if queue["message"]:
         print("--- Queued message ---")
@@ -370,6 +370,9 @@ def confirm_queue(queue):
         print("----------------------")
     for attachment in queue["attachments"]:
         print(f"Attachment: {attachment}")
+    if not require_confirmation:
+        print("Queue approved automatically; sending without a terminal prompt.")
+        return True
     try:
         confirmation = input("Type SEND to confirm; anything else leaves the queue untouched: ")
     except EOFError:
@@ -806,6 +809,11 @@ def main():
         default=Path(__file__).resolve().parent / "queue" / "pending.json",
         help="Path manifest JSON antrean (default: queue/pending.json).",
     )
+    parser.add_argument(
+        "--require-queue-confirmation",
+        action="store_true",
+        help="Minta mengetik SEND sebelum mengirim antrean.",
+    )
     args = parser.parse_args()
     if not 1 <= args.interval <= 3600:
         parser.error("--interval harus antara 1 dan 3600 detik.")
@@ -831,7 +839,7 @@ def main():
                     print("Antrean yang sama belum dikonfirmasi; menunggu perubahan antrean atau pemberitahuan hilang.")
                     action = None
                     action_queue = None
-                elif confirm_queue(queue):
+                elif confirm_queue(queue, args.require_queue_confirmation):
                     current_queue = load_queue(args.queue_file)
                     if current_queue is None or current_queue["fingerprint"] != queue["fingerprint"]:
                         print("Antrean berubah selama konfirmasi; tidak ada yang dikirim. Skrip akan memeriksanya lagi.")

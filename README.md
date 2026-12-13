@@ -1,8 +1,8 @@
 # Claude Auto Continue
 
-A local utility that monitors Claude Desktop for usage-limit notices. When a matching **Continue** button becomes enabled, it either clicks the button or can send a confirmed queued follow-up message and attachments instead.
+A local utility that monitors Claude Desktop for usage-limit notices. When a matching **Continue** button becomes enabled, it either clicks the button or automatically sends a queued follow-up message and attachments instead.
 
-The scripts interact only with the desktop UI. They do not use the Claude API or bypass usage limits; Claude determines when usage becomes available again. A queued follow-up is sent as a new message only after explicit confirmation in the terminal.
+The scripts interact only with the desktop UI. They do not use the Claude API or bypass usage limits; Claude determines when usage becomes available again. A queued follow-up is sent automatically as a new message. An optional terminal confirmation can be enabled for users who want manual approval.
 
 ## Platform support
 
@@ -32,6 +32,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\AutoContinue.ps1
 
 The script checks every 30 seconds. Stop it with `Ctrl+C`. Set a different interval, such as 60 seconds, with `-CheckIntervalSeconds 60`. Run a single check with `-Once`; use `-Once -WhatIf` to preview without clicking or sending.
 
+Queued follow-ups are sent automatically by default; no `SEND` input is needed:
+
+```powershell
+.\AutoContinue.ps1
+```
+
+The script displays the queued message and attachment paths, but does not wait for terminal input. If you want manual approval, add `-RequireQueueConfirmation`. This restores the `SEND` prompt. Use `-Once` for one check, or combine `-WhatIf` with `-RequireQueueConfirmation` to preview without sending.
+
 ### Queue a follow-up message or files
 
 Create the queue folder and open a new manifest:
@@ -53,9 +61,9 @@ Use this JSON structure:
 }
 ```
 
-Both `message` and `attachments` are optional individually, but at least one must contain content. Attachment paths must point to existing files. When the usage limit has reset and the **Continue** button is enabled, the script displays the queued message and file paths in PowerShell. Type `SEND` to confirm. The script then attaches the files and submits the queued content as a **new user message**. Claude receives it as the latest instruction and starts responding to that message; the script does **not** click **Continue** to resume the interrupted answer.
+Both `message` and `attachments` are optional individually, but at least one must contain content. Attachment paths must point to existing files. When the usage limit has reset and the **Continue** button is enabled, the script displays the queued message and file paths in PowerShell. By default, the queue is approved automatically and no terminal input is needed. The script then attaches the files and submits the queued content as a **new user message**. Claude receives it as the latest instruction and starts responding to that message; the script does **not** click **Continue** to resume the interrupted answer.
 
-When no queue manifest exists, the script retains its original behavior and clicks **Continue** when enabled. If a queue exists, it will only send it after the confirmation; declining leaves the queue untouched and does not click **Continue**. It will ask again only after the queue content or attachment files change, or after the usage-limit notice clears and a later pause occurs. After a successful send, the manifest is moved to `queue\sent\` as an archive; the referenced attachment files are not moved or deleted. The `/queue/` directory is excluded from Git so private prompts and file paths are not committed.
+When no queue manifest exists, the script retains its original behavior and clicks **Continue** when enabled. If a queue exists, it sends it automatically. With `-RequireQueueConfirmation`, declining the `SEND` prompt leaves the queue untouched and does not click **Continue**. It asks again only after the queue content or attachment files change, or after the usage-limit notice clears and a later pause occurs. After a successful send, the manifest is moved to `queue\sent\` as an archive; the referenced attachment files are not moved or deleted. The `/queue/` directory is excluded from Git so private prompts and file paths are not committed.
 
 If the composer already contains an unsent draft, the script leaves it unchanged and stops rather than overwrite it. If an attachment or send control cannot be identified, the script reports an error and does not claim success. Review the composer before restarting if an error occurred partway through attaching files.
 
@@ -101,6 +109,7 @@ The script checks every 30 seconds. Stop it with `Ctrl+C`. If your distribution 
 python3 auto_continue.py --once
 python3 auto_continue.py --dry-run
 python3 auto_continue.py --interval 60
+python3 auto_continue.py --require-queue-confirmation
 ```
 
 - `--once`: perform one check and exit.
@@ -108,6 +117,7 @@ python3 auto_continue.py --interval 60
 - `--interval 60`: check every 60 seconds (valid range: 1–3600).
 - `--verbose`: show details about issues while reading the accessibility tree.
 - `--queue-file PATH`: use a different JSON queue manifest (default: `queue/pending.json`).
+- `--require-queue-confirmation`: require typing `SEND` before sending a queue; this is optional because automatic sending is the default.
 
 ### Queue a follow-up message or files
 
@@ -130,7 +140,7 @@ Use the same manifest format as the Windows instructions:
 }
 ```
 
-The message and attachments are individually optional, but the manifest must contain at least one. When Claude's usage limit has reset, the script displays the queued message and file paths in the terminal and waits for you to type `SEND`. It then submits the content as a **new user message**; it does not click **Continue**. Without a queue, the usual automatic **Continue** behavior remains. Declining confirmation leaves the queue in place and does not fall back to clicking **Continue**. After sending, the manifest is moved to `queue/sent/`; attachment files remain where they are. Keep the queue private: `/queue/` is excluded from Git.
+The message and attachments are individually optional, but the manifest must contain at least one. When Claude's usage limit has reset, the script displays the queued message and file paths in the terminal and submits the content as a **new user message**; it does not click **Continue**. Without a queue, the usual automatic **Continue** behavior remains. Add `--require-queue-confirmation` if you want to type `SEND` before sending. Declining that prompt leaves the queue in place and does not fall back to clicking **Continue**. After sending, the manifest is moved to `queue/sent/`; attachment files remain where they are. Keep the queue private: `/queue/` is excluded from Git.
 
 The script stops rather than replacing an existing composer draft. If a UI control cannot be uniquely identified or a platform accessibility action fails, it reports an error instead of claiming the message was sent. Review Claude's composer before retrying if an error occurred partway through attaching files.
 
