@@ -30,6 +30,22 @@ repeatable automated validation.
 6. Add CI and platform-specific test suites.
 7. Add installation and autostart support.
 
+## Implementation Status
+
+- **Phase 1:** test matrix defined; native UI execution remains manual.
+- **Phase 2:** crash-safe `sending` state is implemented in the Python queue
+  engine and Windows queue flow.
+- **Phase 3:** versioned FIFO queue support is implemented in Python and
+  Windows, with legacy `pending.json` compatibility.
+- **Phase 4:** queue status, redacted logs, and optional desktop notifications
+  are implemented.
+- **Phase 5:** safe read-only inspection is implemented for macOS/Linux and
+  Windows. UI discovery still needs native variation testing.
+- **Phase 6:** unit tests, PowerShell tests, syntax checks, and GitHub Actions
+  CI are added.
+- **Phase 7:** Windows, macOS, and Linux installation/autostart entry points
+  are added.
+
 ## Phase 1 - Native End-to-End Validation
 
 ### Tasks

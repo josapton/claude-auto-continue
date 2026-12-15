@@ -110,6 +110,8 @@ python3 auto_continue.py --once
 python3 auto_continue.py --dry-run
 python3 auto_continue.py --interval 60
 python3 auto_continue.py --require-queue-confirmation
+python3 auto_continue.py --status
+python3 auto_continue.py --inspect
 ```
 
 - `--once`: perform one check and exit.
@@ -118,6 +120,10 @@ python3 auto_continue.py --require-queue-confirmation
 - `--verbose`: show details about issues while reading the accessibility tree.
 - `--queue-file PATH`: use a different JSON queue manifest (default: `queue/pending.json`).
 - `--require-queue-confirmation`: require typing `SEND` before sending a queue; this is optional because automatic sending is the default.
+- `--status`: print queue state counts and exit.
+- `--inspect`: print only allowlisted accessibility control names and roles.
+- `--log-file PATH`: append timestamped, redacted log events.
+- `--notify`: show a desktop notification after queue delivery or failure.
 
 ### Queue a follow-up message or files
 
@@ -143,6 +149,40 @@ Use the same manifest format as the Windows instructions:
 The message and attachments are individually optional, but the manifest must contain at least one. When Claude's usage limit has reset, the script displays the queued message and file paths in the terminal and submits the content as a **new user message**; it does not click **Continue**. Without a queue, the usual automatic **Continue** behavior remains. Add `--require-queue-confirmation` if you want to type `SEND` before sending. Declining that prompt leaves the queue in place and does not fall back to clicking **Continue**. After sending, the manifest is moved to `queue/sent/`; attachment files remain where they are. Keep the queue private: `/queue/` is excluded from Git.
 
 The script stops rather than replacing an existing composer draft. If a UI control cannot be uniquely identified or a platform accessibility action fails, it reports an error instead of claiming the message was sent. Review Claude's composer before retrying if an error occurred partway through attaching files.
+
+### FIFO queue
+
+The queue file may contain a versioned list of items:
+
+```json
+{
+  "version": 1,
+  "items": [
+    { "id": "first", "message": "First instruction", "attachments": [] },
+    { "id": "second", "message": "Second instruction", "attachments": [] }
+  ]
+}
+```
+
+Items are processed in insertion order. The legacy `pending.json` object remains supported and is migrated automatically when the queue is saved. A crash-safe `sending` state is persisted before UI action; uncertain deliveries remain recoverable instead of being silently marked as sent.
+
+### Installation and autostart
+
+On macOS/Linux, run:
+
+```sh
+sh install.sh
+sh install.sh --autostart
+```
+
+On Windows, run:
+
+```powershell
+.\install.ps1
+.\install.ps1 -Autostart
+```
+
+Autostart requires an interactive graphical desktop session. Sleep, lock, and screen-off behavior may prevent Claude's UI from being accessed.
 
 ## Limitations and test status
 

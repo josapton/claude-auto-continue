@@ -152,6 +152,17 @@ class QueueTests(unittest.TestCase):
         perform.assert_called_once_with("continue", None, False)
         archive.assert_not_called()
 
+    def test_sending_queue_never_falls_back_to_continue(self):
+        queue = {"path": Path("pending.json"), "state": "sending", "item": {}, "queue": {}}
+        with patch("sys.argv", ["auto_continue.py", "--once"]), \
+                patch.object(auto_continue, "scan", return_value="READY"), \
+                patch.object(auto_continue, "load_queue", return_value=queue), \
+                patch.object(auto_continue, "perform") as perform:
+            result = auto_continue.main()
+
+        self.assertEqual(result, 0)
+        perform.assert_not_called()
+
     def test_dry_run_never_loads_or_sends_queue(self):
         with patch("sys.argv", ["auto_continue.py", "--once", "--dry-run"]), \
                 patch.object(auto_continue, "scan", return_value="READY"), \

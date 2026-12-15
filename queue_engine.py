@@ -1,0 +1,186 @@
+"""Queue storage, FIFO processing, and crash-safe delivery state."""
+
+import hashlib
+import json
+import os
+import shutil
+import time
+import uuid
+from pathlib import Path
+
+
+VALID_STATES = {"pending", "sending", "sent", "failed"}
+
+
+def _read_json(path):
+    try:
+        with path.open("r", encoding="utf-8-sig") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Could not read queue file '{path}': {exc}") from exc
+
+
+def _atomic_write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _fingerprint(item):
+    payload = [item.get("message", "")]
+    for attachment in item.get("attachments", []):
+        path = Path(attachment)
+        try:
+            stat = path.stat()
+            payload.append(f"{path}|{stat.st_size}|{stat.st_mtime_ns}")
+        except OSError:
+            payload.append(str(path))
+    return hashlib.sha256("\n".join(payload).encode("utf-8")).hexdigest()
+
+
+def _normalize_item(raw, index):
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"Queue item {index} must be a JSON object.")
+    message = raw.get("message", "")
+    attachments = raw.get("attachments", [])
+    if not isinstance(message, str):
+        raise RuntimeError(f"Queue item {index} has a non-string message.")
+    if not isinstance(attachments, list) or not all(isinstance(path, str) for path in attachments):
+        raise RuntimeError(f"Queue item {index} attachments must be an array of paths.")
+    if not message.strip() and not attachments:
+        raise RuntimeError(f"Queue item {index} has no message or attachment.")
+
+    resolved = []
+    for path_entry in attachments:
+        path = Path(path_entry).expanduser()
+        try:
+            path = path.resolve(strict=True)
+        except OSError as exc:
+            raise RuntimeError(f"Queued attachment does not exist: '{path_entry}'.") from exc
+        if not path.is_file():
+            raise RuntimeError(f"Queued attachment is not a file: '{path_entry}'.")
+        resolved.append(path)
+
+    item = {
+        "id": str(raw.get("id") or f"{int(time.time() * 1000)}-{index}-{uuid.uuid4().hex[:8]}"),
+        "message": message,
+        "attachments": resolved,
+        "fingerprint": _fingerprint({"message": message, "attachments": resolved}),
+        "state": raw.get("state", "pending"),
+        "attempt_id": raw.get("attempt_id"),
+        "error": raw.get("error"),
+    }
+    if item["state"] not in VALID_STATES:
+        raise RuntimeError(f"Queue item {index} has invalid state '{item['state']}'.")
+    return item
+
+
+def load_queue(path):
+    """Load legacy pending.json or a versioned FIFO queue."""
+    queue_path = Path(path).expanduser()
+    raw = _read_json(queue_path)
+    if raw is None:
+        return {"path": queue_path.resolve(), "version": 1, "items": []}
+    if not isinstance(raw, dict):
+        raise RuntimeError("The queue file must contain a JSON object.")
+
+    if "items" in raw:
+        if raw.get("version") != 1:
+            raise RuntimeError("Only queue schema version 1 is supported.")
+        raw_items = raw["items"]
+        if not isinstance(raw_items, list):
+            raise RuntimeError("The queue 'items' field must be an array.")
+    else:
+        raw_items = [raw]
+
+    items = [_normalize_item(item, index) for index, item in enumerate(raw_items)]
+    ids = [item["id"] for item in items]
+    if len(ids) != len(set(ids)):
+        raise RuntimeError("Queue item IDs must be unique.")
+    return {"path": queue_path.resolve(), "version": 1, "items": items}
+
+
+def save_queue(queue):
+    """Atomically save a queue with its current item states."""
+    payload = {
+        "version": 1,
+        "items": [
+            {
+                "id": item["id"],
+                "message": item["message"],
+                "attachments": [str(path) for path in item["attachments"]],
+                "state": item["state"],
+                "attempt_id": item.get("attempt_id"),
+                "error": item.get("error"),
+            }
+            for item in queue["items"]
+        ],
+    }
+    _atomic_write_json(queue["path"], payload)
+
+
+def first_pending(queue):
+    return next((item for item in queue["items"] if item["state"] == "pending"), None)
+
+
+def mark_sending(queue, item):
+    item["state"] = "sending"
+    item["attempt_id"] = uuid.uuid4().hex
+    item["error"] = None
+    save_queue(queue)
+    return item["attempt_id"]
+
+
+def mark_sent(queue, item):
+    item["state"] = "sent"
+    item["error"] = None
+    save_queue(queue)
+
+
+def mark_failed(queue, item, error):
+    item["state"] = "failed"
+    item["error"] = str(error)
+    save_queue(queue)
+
+
+def archive_sent(queue):
+    sent_directory = queue["path"].parent / "sent"
+    sent_directory.mkdir(parents=True, exist_ok=True)
+    remaining = []
+    for item in queue["items"]:
+        if item["state"] == "sent":
+            archive = sent_directory / f"{item['id']}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            _atomic_write_json(archive, {
+                "version": 1,
+                "item": {
+                    "id": item["id"],
+                    "message": item["message"],
+                    "attachments": [str(path) for path in item["attachments"]],
+                    "state": "sent",
+                },
+            })
+        else:
+            remaining.append(item)
+    queue["items"] = remaining
+    if remaining:
+        save_queue(queue)
+    else:
+        queue["path"].unlink(missing_ok=True)
+
+
+def status(queue):
+    counts = {state: 0 for state in VALID_STATES}
+    for item in queue["items"]:
+        counts[item["state"]] += 1
+    return counts

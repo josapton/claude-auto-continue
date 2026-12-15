@@ -9,6 +9,12 @@ param(
 
     [switch] $RequireQueueConfirmation,
 
+    [switch] $QueueStatus,
+
+    [string] $LogFile,
+
+    [switch] $Notify,
+
     [string] $QueueFile = (Join-Path $PSScriptRoot 'queue\pending.json')
 )
 
@@ -218,7 +224,30 @@ function Get-QueuedInput {
         throw "The queue file '$Path' must contain a JSON object."
     }
 
-    $messageProperty = $queue.PSObject.Properties['message']
+    $itemsProperty = $queue.PSObject.Properties['items']
+    $item = $queue
+    if ($null -ne $itemsProperty -and $null -ne $itemsProperty.Value) {
+        if ($queue.version -ne 1) {
+            throw "Only queue schema version 1 is supported."
+        }
+        $pendingItems = @($itemsProperty.Value | Where-Object {
+            $_.state -eq 'pending' -or $null -eq $_.state
+        })
+        if ($pendingItems.Count -eq 0) {
+            $unresolvedItems = @($itemsProperty.Value | Where-Object {
+                $_.state -eq 'sending' -or $_.state -eq 'failed'
+            })
+            if ($unresolvedItems.Count -eq 0) {
+                return $null
+            }
+            $item = $unresolvedItems[0]
+        }
+        else {
+            $item = $pendingItems[0]
+        }
+    }
+
+    $messageProperty = $item.PSObject.Properties['message']
     $message = if ($null -ne $messageProperty -and $null -ne $messageProperty.Value) {
         [string] $messageProperty.Value
     }
@@ -226,7 +255,7 @@ function Get-QueuedInput {
         ''
     }
     $attachments = @()
-    $attachmentsProperty = $queue.PSObject.Properties['attachments']
+    $attachmentsProperty = $item.PSObject.Properties['attachments']
     if ($null -ne $attachmentsProperty -and $null -ne $attachmentsProperty.Value) {
         $attachments = @($attachmentsProperty.Value | ForEach-Object { [string] $_ })
     }
@@ -267,9 +296,97 @@ function Get-QueuedInput {
 
     return [pscustomobject]@{
         Path = (Resolve-Path -LiteralPath $Path).Path
+        Queue = $queue
+        Item = $item
+        ItemId = if ($null -ne $item.PSObject.Properties['id']) { [string] $item.id } else { $null }
+        State = if ($null -ne $item.PSObject.Properties['state']) { [string] $item.state } else { 'pending' }
         Message = $message
         Attachments = @($resolvedAttachments.ToArray())
         Fingerprint = $fingerprint
+    }
+}
+
+function Set-QueueItemState {
+    param(
+        [pscustomobject] $Queue,
+        [string] $State,
+        [string] $ErrorMessage
+    )
+
+    $queuePath = $Queue.Path
+    $queueObject = $Queue.Queue
+    $item = $Queue.Item
+    $item.state = $State
+    if ($State -eq 'sending') {
+        $item.attempt_id = [guid]::NewGuid().ToString('N')
+        $item.error = $null
+    }
+    elseif ($State -eq 'failed') {
+        $item.error = $ErrorMessage
+    }
+    else {
+        $item.error = $null
+    }
+
+    $payload = if ($null -ne $queueObject.PSObject.Properties['items']) {
+        $queueObject
+    }
+    else {
+        $item
+    }
+    $payload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $queuePath -Encoding UTF8
+}
+
+function Get-QueueStatus {
+    param([string] $Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Write-Host 'Queue: no pending.json'
+        return
+    }
+
+    function Write-ProjectLog {
+        param([string] $Message)
+
+        if ([string]::IsNullOrWhiteSpace($LogFile)) {
+            return
+        }
+        $directory = Split-Path -Parent $LogFile
+        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        }
+        Add-Content -LiteralPath $LogFile -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
+    }
+
+    function Send-ProjectNotification {
+        param([string] $Message)
+
+        if (-not $Notify) {
+            return
+        }
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+            $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
+            $notifyIcon.Visible = $true
+            $notifyIcon.ShowBalloonTip(5000, 'Claude Auto Continue', $Message, 'Info')
+            Start-Sleep -Milliseconds 500
+            $notifyIcon.Dispose()
+        }
+        catch {
+            Write-Verbose "Desktop notification unavailable: $($_.Exception.Message)"
+        }
+    }
+    $queue = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $items = if ($null -ne $queue.PSObject.Properties['items']) {
+        @($queue.items)
+    }
+    else {
+        @($queue)
+    }
+    foreach ($state in @('pending', 'sending', 'sent', 'failed')) {
+        $count = @($items | Where-Object { $_.state -eq $state -or ($state -eq 'pending' -and $null -eq $_.state) }).Count
+        Write-Host ("{0}: {1}" -f $state, $count)
     }
 }
 
@@ -570,16 +687,38 @@ function Send-QueuedInput {
 }
 
 function Archive-QueueFile {
-    param([string] $Path)
+    param([pscustomobject] $Queue)
 
-    $queueDirectory = Split-Path -Parent $Path
+    $queueDirectory = Split-Path -Parent $Queue.Path
     $sentDirectory = Join-Path $queueDirectory 'sent'
     if (-not (Test-Path -LiteralPath $sentDirectory -PathType Container)) {
         New-Item -ItemType Directory -Path $sentDirectory -Force | Out-Null
     }
-    $archiveName = 'pending-{0}-{1}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmssfff'), [guid]::NewGuid().ToString('N')
+    $archiveName = '{0}-{1}.json' -f (
+        if ($Queue.ItemId) { $Queue.ItemId } else { 'pending' }
+    ), (Get-Date -Format 'yyyyMMdd-HHmmssfff')
     $archivePath = Join-Path $sentDirectory $archiveName
-    Move-Item -LiteralPath $Path -Destination $archivePath -ErrorAction Stop
+    $queueObject = $Queue.Queue
+    if ($null -ne $queueObject.PSObject.Properties['items']) {
+        $Queue.Item.state = 'sent'
+        $Queue.Item.error = $null
+        $archivePayload = [pscustomobject]@{
+            version = 1
+            item = $Queue.Item
+        }
+        $archivePayload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $archivePath -Encoding UTF8
+        $remaining = @($queueObject.items | Where-Object { $_.id -ne $Queue.ItemId })
+        if ($remaining.Count -gt 0) {
+            $queueObject.items = $remaining
+            $queueObject | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $Queue.Path -Encoding UTF8
+        }
+        else {
+            Remove-Item -LiteralPath $Queue.Path -Force
+        }
+    }
+    else {
+        Move-Item -LiteralPath $Queue.Path -Destination $archivePath -ErrorAction Stop
+    }
     Write-Host "Queued input archived to '$archivePath'."
 }
 
@@ -678,6 +817,17 @@ function Invoke-AutoContinueCheck {
             if ($null -ne $button) {
                 $queue = Get-QueuedInput -Path $QueuePath
                 if ($null -ne $queue) {
+                    if ($queue.State -in @('sending', 'failed')) {
+                        Write-Host "Queued follow-up is '$($queue.State)' and will not be sent again until recovered."
+                        return [pscustomobject]@{
+                            WindowFound = $true
+                            NoticePresent = $true
+                            Clicked = $false
+                            QueueSent = $false
+                            QueueDeclined = $false
+                            QueueFingerprint = $null
+                        }
+                    }
                     if ($queue.Fingerprint -eq $DeclinedQueueFingerprint) {
                         Write-Host 'Queued follow-up was not confirmed. Waiting without clicking Continue.'
                         return [pscustomobject]@{
@@ -702,9 +852,20 @@ function Invoke-AutoContinueCheck {
                     }
 
                     if ($PSCmdlet.ShouldProcess('Claude Desktop', 'Send the confirmed queued message and attachments as a new message')) {
-                        Send-QueuedInput -Window $window -Queue $queue
-                        Archive-QueueFile -Path $queue.Path
+                        Set-QueueItemState -Queue $queue -State 'sending'
+                        try {
+                            Send-QueuedInput -Window $window -Queue $queue
+                            Archive-QueueFile -Queue $queue
+                        }
+                        catch {
+                            Set-QueueItemState -Queue $queue -State 'failed' -ErrorMessage $_.Exception.Message
+                            Write-ProjectLog -Message "QUEUE_FAILED $($_.Exception.Message)"
+                            Send-ProjectNotification -Message 'Queued follow-up failed'
+                            throw
+                        }
                         Write-Host "Queued follow-up sent to Claude at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'). Continue was not clicked."
+                        Write-ProjectLog -Message 'QUEUE_SENT'
+                        Send-ProjectNotification -Message 'Queued follow-up sent'
                         return [pscustomobject]@{
                             WindowFound = $true
                             NoticePresent = $true
@@ -763,6 +924,11 @@ function Invoke-AutoContinueCheck {
         QueueDeclined = $false
         QueueFingerprint = $null
     }
+}
+
+if ($QueueStatus) {
+    Get-QueueStatus -Path $QueueFile
+    exit 0
 }
 
 if ($Inspect) {

@@ -2,19 +2,18 @@
 """Auto-continue Claude Desktop on macOS and Linux using native accessibility APIs."""
 
 import argparse
-import hashlib
-import json
 import platform
-import shutil
 import subprocess
 import sys
 import time
-import uuid
 from pathlib import Path
+
+import queue_engine
 
 
 MACOS_SCRIPT = r'''
 on run
+    set output to ""
     tell application "System Events"
         if not (exists process "Claude") then return "NO_WINDOW"
         tell process "Claude"
@@ -68,6 +67,33 @@ on run
             return "NO_NOTICE"
         end tell
     end tell
+end run
+'''
+
+MACOS_INSPECT_SCRIPT = r'''
+on run
+    tell application "System Events"
+        if not (exists process "Claude") then return "NO_WINDOW"
+        tell process "Claude"
+            repeat with currentWindow in windows
+                repeat with currentElement in entire contents of currentWindow
+                    set elementRole to ""
+                    set elementName to ""
+                    try
+                        set elementRole to role of currentElement as text
+                        set elementName to name of currentElement as text
+                    end try
+                    if elementRole is "AXButton" or elementRole is "AXTextArea" or elementRole is "AXTextField" then
+                        set safeNames to {"Continue", "Send", "Send message", "Add files, connectors, and more", "Add files", "Upload file", "Upload files", "Attach files", "Write a message", "Open", "Cancel"}
+                        if safeNames contains elementName then
+                            set output to output & elementRole & "|" & elementName & linefeed
+                        end if
+                    end if
+                end repeat
+            end repeat
+        end tell
+    end tell
+    return output
 end run
 '''
 
@@ -316,49 +342,28 @@ def has_usage_limit_notice(text):
 
 
 def load_queue(path):
-    queue_path = Path(path).expanduser()
-    try:
-        with queue_path.open("r", encoding="utf-8-sig") as queue_file:
-            raw_queue = json.load(queue_file)
-    except FileNotFoundError:
+    queue = queue_engine.load_queue(path)
+    item = queue_engine.first_pending(queue)
+    if item is None:
+        unresolved = next(
+            (candidate for candidate in queue["items"] if candidate["state"] in {"sending", "failed"}),
+            None,
+        )
+        if unresolved is not None:
+            return {
+                "path": queue["path"],
+                "state": unresolved["state"],
+                "queue": queue,
+                "item": unresolved,
+            }
         return None
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Could not read queue file '{queue_path}': {exc}") from exc
-
-    if not isinstance(raw_queue, dict):
-        raise RuntimeError("The queue manifest must be a JSON object.")
-
-    message = raw_queue.get("message", "")
-    attachments = raw_queue.get("attachments", [])
-    if not isinstance(message, str):
-        raise RuntimeError("The queue manifest's 'message' must be a string.")
-    if not isinstance(attachments, list) or not all(isinstance(item, str) for item in attachments):
-        raise RuntimeError("The queue manifest's 'attachments' must be an array of file paths.")
-    if not message.strip() and not attachments:
-        raise RuntimeError("The queue manifest must contain a message or at least one attachment.")
-
-    resolved_attachments = []
-    for path_entry in attachments:
-        attachment = Path(path_entry).expanduser()
-        try:
-            attachment = attachment.resolve(strict=True)
-        except OSError as exc:
-            raise RuntimeError(f"Queued attachment does not exist: '{path_entry}'.") from exc
-        if not attachment.is_file():
-            raise RuntimeError(f"Queued attachment is not a file: '{path_entry}'.")
-        resolved_attachments.append(attachment)
-
-    fingerprint_data = [message]
-    for attachment in resolved_attachments:
-        stat = attachment.stat()
-        fingerprint_data.append(f"{attachment}|{stat.st_size}|{stat.st_mtime_ns}")
-    fingerprint = hashlib.sha256("\n".join(fingerprint_data).encode("utf-8")).hexdigest()
-
     return {
-        "path": queue_path.resolve(),
-        "message": message,
-        "attachments": resolved_attachments,
-        "fingerprint": fingerprint,
+        "path": queue["path"],
+        "message": item["message"],
+        "attachments": item["attachments"],
+        "fingerprint": item["fingerprint"],
+        "queue": queue,
+        "item": item,
     }
 
 
@@ -381,21 +386,18 @@ def confirm_queue(queue, require_confirmation=False):
 
 
 def archive_queue(queue):
-    current_queue = load_queue(queue["path"])
-    if current_queue is None or current_queue["fingerprint"] != queue["fingerprint"]:
+    current = queue_engine.load_queue(queue["path"])
+    current_item = next(
+        (item for item in current["items"] if item["id"] == queue["item"]["id"]),
+        None,
+    )
+    if current_item is None or current_item["fingerprint"] != queue["fingerprint"]:
         raise RuntimeError(
             "The queued message was sent, but the queue manifest changed and was left in place."
         )
-
-    sent_directory = queue["path"].parent / "sent"
-    try:
-        sent_directory.mkdir(parents=True, exist_ok=True)
-        archive_name = f"pending-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}.json"
-        archive_path = sent_directory / archive_name
-        shutil.move(str(queue["path"]), str(archive_path))
-    except OSError as exc:
-        raise RuntimeError(f"The queued message was sent, but its manifest could not be archived: {exc}") from exc
-    print(f"Queued input archived to '{archive_path}'.")
+    queue_engine.mark_sent(current, current_item)
+    queue_engine.archive_sent(current)
+    print("Queued input archived to 'queue/sent/'.")
 
 
 def run_osascript(script, arguments, timeout=60):
@@ -422,6 +424,10 @@ def run_osascript(script, arguments, timeout=60):
 
 def scan_macos():
     return run_osascript(MACOS_SCRIPT, [])
+
+
+def inspect_macos():
+    return run_osascript(MACOS_INSPECT_SCRIPT, [])
 
 
 def perform_macos(action, queue=None):
@@ -537,6 +543,27 @@ def find_linux_ready(verbose=False):
 def scan_linux(verbose=False):
     status, _, _, _, _, _ = find_linux_ready(verbose)
     return status
+
+
+def inspect_linux(verbose=False):
+    _, _, applications = get_linux_accessibility(verbose)
+    allowed = {
+        "continue", "send", "send message", "add files, connectors, and more",
+        "add files", "upload file", "upload files", "attach files",
+        "write a message", "open", "cancel",
+    }
+    output = []
+    for application in applications:
+        for window in children_of(application, verbose):
+            for element in walk_accessible(window, verbose):
+                try:
+                    role = element.getRoleName()
+                    name = (element.name or "").strip()
+                    if name.casefold() in allowed:
+                        output.append(f"{role}|{name}")
+                except Exception:
+                    continue
+    return "\n".join(output)
 
 
 def accessible_action(element, description):
@@ -778,6 +805,30 @@ def report(result, waiting_for_notice_to_clear=False, dry_run=False):
         print(f"Tidak ada pemberitahuan batas penggunaan. ({timestamp})")
 
 
+def write_log(path, message):
+    if path is None:
+        return
+    path = Path(path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+
+
+def notify(message):
+    system = platform.system()
+    try:
+        if system == "Darwin":
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{message}" with title "Claude Auto Continue"'],
+                check=False,
+                timeout=5,
+            )
+        elif system == "Linux":
+            subprocess.run(["notify-send", "Claude Auto Continue", message], check=False, timeout=5)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Pantau Claude Desktop dan Continue otomatis atau kirim pesan antrean setelah batas direset."
@@ -814,12 +865,29 @@ def main():
         action="store_true",
         help="Minta mengetik SEND sebelum mengirim antrean.",
     )
+    parser.add_argument("--status", action="store_true", help="Tampilkan status antrean lalu keluar.")
+    parser.add_argument("--log-file", type=Path, help="Tulis log lokal ke path ini.")
+    parser.add_argument("--notify", action="store_true", help="Tampilkan notifikasi desktop saat antrean dikirim/gagal.")
+    parser.add_argument("--inspect", action="store_true", help="Tampilkan metadata kontrol aman tanpa mengirim.")
     args = parser.parse_args()
     if not 1 <= args.interval <= 3600:
         parser.error("--interval harus antara 1 dan 3600 detik.")
 
     waiting_for_notice_to_clear = False
     declined_queue_fingerprint = None
+    if args.inspect:
+        system = platform.system()
+        if system == "Darwin":
+            print(inspect_macos())
+        elif system == "Linux":
+            print(inspect_linux(args.verbose))
+        else:
+            parser.error("--inspect tidak didukung di Windows.")
+        return 0
+    if args.status:
+        queue = queue_engine.load_queue(args.queue_file)
+        print(queue_engine.status(queue))
+        return 0
     try:
         while True:
             result = scan(verbose=args.verbose)
@@ -834,6 +902,13 @@ def main():
                 queue = load_queue(args.queue_file)
                 if queue is None:
                     action = "continue"
+                    action_queue = None
+                elif queue.get("state") in {"sending", "failed"}:
+                    print(
+                        f"Antrean berstatus {queue['state']} dan tidak akan dikirim ulang "
+                        "hingga status diperiksa atau dipulihkan."
+                    )
+                    action = None
                     action_queue = None
                 elif queue["fingerprint"] == declined_queue_fingerprint:
                     print("Antrean yang sama belum dikonfirmasi; menunggu perubahan antrean atau pemberitahuan hilang.")
@@ -855,12 +930,29 @@ def main():
                     action_queue = None
 
                 if action:
-                    result = perform(action, action_queue, args.verbose)
+                    if action == "send" and action_queue.get("queue") is not None:
+                        queue_engine.mark_sending(
+                            action_queue["queue"],
+                            action_queue["item"],
+                        )
+                    try:
+                        result = perform(action, action_queue, args.verbose)
+                    except RuntimeError as exc:
+                        if action == "send" and action_queue.get("queue") is not None:
+                            queue_engine.mark_failed(
+                                action_queue["queue"],
+                                action_queue["item"],
+                                exc,
+                            )
+                        raise
                     if action == "continue":
                         print(f"Tombol Continue diklik pada {time.strftime('%Y-%m-%d %H:%M:%S')}.")
                     else:
                         archive_queue(queue)
                         print("Pesan antrean dikirim sebagai pesan baru; Continue tidak diklik.")
+                        write_log(args.log_file, "QUEUE_SENT")
+                        if args.notify:
+                            notify("Queued follow-up sent")
                     waiting_for_notice_to_clear = True
                     declined_queue_fingerprint = None
             elif result == "READY" and waiting_for_notice_to_clear:
@@ -874,6 +966,9 @@ def main():
         return 0
     except RuntimeError as exc:
         print(f"Kesalahan: {exc}", file=sys.stderr)
+        write_log(args.log_file, f"ERROR {exc}")
+        if args.notify:
+            notify("Queue delivery failed")
         return 1
 
 

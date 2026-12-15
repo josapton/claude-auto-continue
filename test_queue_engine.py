@@ -1,0 +1,90 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import queue_engine
+
+
+class QueueEngineTests(unittest.TestCase):
+    def test_fifo_loads_legacy_and_versioned_queues(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            legacy = root / "legacy.json"
+            legacy.write_text(
+                json.dumps({"message": "Legacy", "attachments": []}),
+                encoding="utf-8",
+            )
+            queue = queue_engine.load_queue(legacy)
+            self.assertEqual(queue_engine.first_pending(queue)["message"], "Legacy")
+
+            fifo = root / "fifo.json"
+            fifo.write_text(
+                json.dumps({
+                    "version": 1,
+                    "items": [
+                        {"id": "first", "message": "First", "attachments": []},
+                        {"id": "second", "message": "Second", "attachments": []},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            queue = queue_engine.load_queue(fifo)
+            self.assertEqual(queue_engine.first_pending(queue)["id"], "first")
+
+    def test_sending_state_is_persisted_before_delivery(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "pending.json"
+            path.write_text(
+                json.dumps({"message": "Send me", "attachments": []}),
+                encoding="utf-8",
+            )
+            queue = queue_engine.load_queue(path)
+            item = queue_engine.first_pending(queue)
+            attempt = queue_engine.mark_sending(queue, item)
+
+            restored = queue_engine.load_queue(path)
+            restored_item = restored["items"][0]
+            self.assertEqual(restored_item["state"], "sending")
+            self.assertEqual(restored_item["attempt_id"], attempt)
+
+    def test_sent_items_are_archived_and_pending_items_remain(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "pending.json"
+            path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "items": [
+                        {"id": "first", "message": "First", "attachments": []},
+                        {"id": "second", "message": "Second", "attachments": []},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            queue = queue_engine.load_queue(path)
+            first = queue_engine.first_pending(queue)
+            queue_engine.mark_sending(queue, first)
+            queue_engine.mark_sent(queue, first)
+            queue_engine.archive_sent(queue)
+
+            restored = queue_engine.load_queue(path)
+            self.assertEqual([item["id"] for item in restored["items"]], ["second"])
+            self.assertEqual(len(list((path.parent / "sent").glob("first-*.json"))), 1)
+
+    def test_status_counts_queue_states(self):
+        queue = {
+            "items": [
+                {"state": "pending"},
+                {"state": "sending"},
+                {"state": "sent"},
+                {"state": "failed"},
+            ],
+        }
+        self.assertEqual(
+            queue_engine.status(queue),
+            {"pending": 1, "sending": 1, "sent": 1, "failed": 1},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
