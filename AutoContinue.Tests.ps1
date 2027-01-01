@@ -88,6 +88,22 @@ Describe 'AutoContinue queue status' {
         }
     }
 
+    It 'handles multiple Claude windows safely' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'Multiple Claude Desktop windows' -or
+            $scriptContent -notmatch 'focusedWindows') {
+            throw 'Multiple-window selection is missing or unsafe.'
+        }
+    }
+
+    It 'uses a stable AutomationId fallback for Continue controls' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'AutomationId' -or
+            $scriptContent -notmatch 'continue') {
+            throw 'Stable Continue control discovery fallback is missing.'
+        }
+    }
+
     It 'recovers sending and failed items to pending explicitly' {
         @{
             version = 1

@@ -22,6 +22,7 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(auto_continue.is_try_again_control("Coba lagi"))
         self.assertFalse(auto_continue.has_usage_limit_notice("Try again"))
         self.assertFalse(auto_continue.has_usage_limit_notice("This response didn't load"))
+        self.assertTrue(auto_continue.has_usage_limit_notice("You are out of messages"))
 
     def test_load_queue_resolves_attachment_and_changes_fingerprint(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

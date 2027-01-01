@@ -72,17 +72,30 @@ function Get-ClaudeWindows {
         [System.Windows.Automation.Condition]::TrueCondition
     )
 
+    $claudeWindows = @()
     foreach ($window in $windows) {
         try {
             $process = Get-Process -Id $window.Current.ProcessId -ErrorAction Stop
             if ($process.ProcessName -match '^Claude(?:-)?$') {
-                $window
+                $claudeWindows += $window
             }
         }
         catch {
             Write-Verbose "Could not inspect a Claude window: $($_.Exception.Message)"
         }
     }
+
+    if ($claudeWindows.Count -le 1) {
+        return $claudeWindows
+    }
+
+    $focusedWindows = @($claudeWindows | Where-Object { $_.Current.HasKeyboardFocus })
+    if ($focusedWindows.Count -eq 1) {
+        return $focusedWindows
+    }
+
+    Write-Verbose "Multiple Claude Desktop windows are open and no single focused window was identified."
+    return @()
 }
 
 function Test-UsageLimitText {
@@ -92,6 +105,8 @@ function Test-UsageLimitText {
     return (
         ($value.Contains('paused') -and $value.Contains('usage')) -or
         $value.Contains('out of free messages') -or
+        $value.Contains('you are out of messages') -or
+        $value.Contains('you have reached') -or
         $value.Contains('penggunaan gratis') -or
         $value.Contains('pesan gratis')
     )
@@ -917,8 +932,15 @@ function Find-ContinueButtonForStatus {
             )
             $matches = @(
                 foreach ($button in $buttons) {
-                    if ($button.Current.Name -eq 'Continue') {
-                        $button
+                    $name = [string] $button.Current.Name
+                    $automationId = [string] $button.Current.AutomationId
+                    $stableNameMatch = (
+                        $automationId.Trim().ToLowerInvariant() -match '(^|[-_])continue($|[-_])'
+                    )
+                    if (($name.Trim().ToLowerInvariant() -eq 'continue') -or $stableNameMatch) {
+                        if (-not (Test-TryAgainText -Text $name)) {
+                            $button
+                        }
                     }
                 }
             )

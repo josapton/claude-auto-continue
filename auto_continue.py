@@ -18,6 +18,7 @@ on run
         if not (exists process "Claude") then return "NO_WINDOW"
         tell process "Claude"
             set foundNotice to false
+            set readyWindows to 0
             repeat with currentWindow in windows
                 set windowElements to entire contents of currentWindow
                 set hasNotice to false
@@ -56,13 +57,15 @@ on run
                         set continueButton to item 1 of continueButtons
                         try
                             if enabled of continueButton then
-                                return "READY"
+                                set readyWindows to readyWindows + 1
                             end if
                         end try
                     end if
                 end if
             end repeat
 
+            if readyWindows > 1 then return "NOTICE"
+            if readyWindows is 1 then return "READY"
             if foundNotice then return "NOTICE"
             return "NO_NOTICE"
         end tell
@@ -84,7 +87,7 @@ on run
                         set elementName to name of currentElement as text
                     end try
                     if elementRole is "AXButton" or elementRole is "AXTextArea" or elementRole is "AXTextField" then
-                        set safeNames to {"Continue", "Send", "Send message", "Add files, connectors, and more", "Add files", "Upload file", "Upload files", "Attach files", "Write a message", "Open", "Cancel"}
+                        set safeNames to {"Continue", "Try again", "Send", "Send message", "Add files, connectors, and more", "Add files", "Upload file", "Upload files", "Attach files", "Write a message", "Open", "Cancel"}
                         if safeNames contains elementName then
                             set output to output & elementRole & "|" & elementName & linefeed
                         end if
@@ -338,6 +341,8 @@ def has_usage_limit_notice(text):
     return (
         ("paused" in value and "usage" in value)
         or "out of free messages" in value
+        or "you are out of messages" in value
+        or "you have reached" in value
     )
 
 
@@ -510,6 +515,7 @@ def find_linux_ready(verbose=False):
         return "NO_WINDOW", pyatspi, desktop, None, None, None
 
     found_notice = False
+    ready_candidates = []
     for application in applications:
         for window in children_of(application, verbose):
             elements = list(walk_accessible(window, verbose))
@@ -535,10 +541,17 @@ def find_linux_ready(verbose=False):
                     try:
                         enabled = button.getState().contains(pyatspi.STATE_ENABLED)
                         if enabled:
-                            return "READY", pyatspi, desktop, window, elements, button
+                            ready_candidates.append((window, elements, button))
                     except Exception as exc:
                         if verbose:
                             print(f"Verbose: tidak dapat memeriksa tombol Continue: {exc}", file=sys.stderr)
+
+    if len(ready_candidates) == 1:
+        window, elements, button = ready_candidates[0]
+        return "READY", pyatspi, desktop, window, elements, button
+    if len(ready_candidates) > 1:
+        print("Ambiguous: multiple Claude Desktop windows have an enabled Continue button.")
+        return "NOTICE", pyatspi, desktop, None, None, None
 
     status = "NOTICE" if found_notice else "NO_NOTICE"
     return status, pyatspi, desktop, None, None, None
