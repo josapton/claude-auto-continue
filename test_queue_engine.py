@@ -71,6 +71,43 @@ class QueueEngineTests(unittest.TestCase):
             self.assertEqual([item["id"] for item in restored["items"]], ["second"])
             self.assertEqual(len(list((path.parent / "sent").glob("first-*.json"))), 1)
 
+    def test_missing_ids_get_stable_unique_ids(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "pending.json"
+            path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "items": [
+                        {"message": "First", "attachments": []},
+                        {"message": "Second", "attachments": []},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            first = queue_engine.load_queue(path)
+            second = queue_engine.load_queue(path)
+            first_ids = [item["id"] for item in first["items"]]
+            second_ids = [item["id"] for item in second["items"]]
+
+            self.assertEqual(first_ids, second_ids)
+            self.assertEqual(len(set(first_ids)), 2)
+
+    def test_duplicate_ids_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "pending.json"
+            path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "items": [
+                        {"id": "same", "message": "First", "attachments": []},
+                        {"id": "same", "message": "Second", "attachments": []},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "unique"):
+                queue_engine.load_queue(path)
+
     def test_status_counts_queue_states(self):
         queue = {
             "items": [

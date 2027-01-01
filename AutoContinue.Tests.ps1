@@ -47,4 +47,37 @@ Describe 'AutoContinue queue status' {
             throw "Legacy queue item was not reported as pending: $($output -join ', ')"
         }
     }
+
+    It 'defines project logging and notifications at script scope' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        $logPosition = $scriptContent.IndexOf('function Write-ProjectLog')
+        $statusPosition = $scriptContent.IndexOf('function Get-QueueStatus')
+        $nestedLogPosition = $scriptContent.LastIndexOf('function Write-ProjectLog')
+        $notificationPosition = $scriptContent.IndexOf('function Send-ProjectNotification')
+
+        if ($logPosition -lt 0 -or $notificationPosition -lt 0) {
+            throw 'Project logging or notification function is missing.'
+        }
+        if ($logPosition -ge $statusPosition -or $notificationPosition -ge $statusPosition) {
+            throw 'Project logging or notification function is nested outside script scope.'
+        }
+        if ($nestedLogPosition -ne $logPosition) {
+            throw 'Write-ProjectLog is defined more than once.'
+        }
+    }
+
+    It 'loads versioned items without a state property as pending' {
+        @{
+            version = 1
+            items = @(
+                @{ id = 'first'; message = 'First'; attachments = @() }
+            )
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $queuePath -Encoding UTF8
+
+        $output = & powershell.exe -NoProfile -File $scriptPath `
+            -QueueStatus -QueueFile $queuePath
+        if ($output -notcontains 'pending: 1') {
+            throw "Versioned item without state was not reported as pending: $($output -join ', ')"
+        }
+    }
 }

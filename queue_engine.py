@@ -72,11 +72,13 @@ def _normalize_item(raw, index):
             raise RuntimeError(f"Queued attachment is not a file: '{path_entry}'.")
         resolved.append(path)
 
+    fingerprint = _fingerprint({"message": message, "attachments": resolved})
+    generated_id = f"item-{fingerprint[:16]}-{index}"
     item = {
-        "id": str(raw.get("id") or f"{int(time.time() * 1000)}-{index}-{uuid.uuid4().hex[:8]}"),
+        "id": str(raw.get("id") or generated_id),
         "message": message,
         "attachments": resolved,
-        "fingerprint": _fingerprint({"message": message, "attachments": resolved}),
+        "fingerprint": fingerprint,
         "state": raw.get("state", "pending"),
         "attempt_id": raw.get("attempt_id"),
         "error": raw.get("error"),
@@ -135,43 +137,85 @@ def first_pending(queue):
 
 
 def mark_sending(queue, item):
+    current = load_queue(queue["path"])
+    current_item = next(
+        (candidate for candidate in current["items"]
+         if candidate["fingerprint"] == item["fingerprint"]),
+        None,
+    )
+    if current_item is None:
+        raise RuntimeError("The queue manifest changed before sending.")
+    current_item["state"] = "sending"
+    current_item["attempt_id"] = uuid.uuid4().hex
+    current_item["error"] = None
+    save_queue(current)
     item["state"] = "sending"
-    item["attempt_id"] = uuid.uuid4().hex
+    item["attempt_id"] = current_item["attempt_id"]
     item["error"] = None
-    save_queue(queue)
-    return item["attempt_id"]
+    queue["items"] = current["items"]
+    return current_item["attempt_id"]
 
 
 def mark_sent(queue, item):
+    current = load_queue(queue["path"])
+    current_item = next(
+        (candidate for candidate in current["items"]
+         if candidate["fingerprint"] == item["fingerprint"]),
+        None,
+    )
+    if current_item is None:
+        raise RuntimeError("The queue manifest changed before it could be archived.")
+    current_item["state"] = "sent"
+    current_item["error"] = None
+    save_queue(current)
     item["state"] = "sent"
     item["error"] = None
-    save_queue(queue)
+    queue["items"] = current["items"]
 
 
 def mark_failed(queue, item, error):
+    current = load_queue(queue["path"])
+    current_item = next(
+        (candidate for candidate in current["items"]
+         if candidate["fingerprint"] == item["fingerprint"]),
+        None,
+    )
+    if current_item is None:
+        raise RuntimeError("The queue manifest changed before the failure could be recorded.")
+    current_item["state"] = "failed"
+    current_item["error"] = str(error)
+    save_queue(current)
     item["state"] = "failed"
     item["error"] = str(error)
-    save_queue(queue)
+    queue["items"] = current["items"]
 
 
-def archive_sent(queue):
+def archive_sent(queue, item=None):
     sent_directory = queue["path"].parent / "sent"
     sent_directory.mkdir(parents=True, exist_ok=True)
+    target_fingerprint = item["fingerprint"] if item is not None else None
     remaining = []
-    for item in queue["items"]:
-        if item["state"] == "sent":
-            archive = sent_directory / f"{item['id']}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    for candidate in queue["items"]:
+        should_archive = (
+            candidate["state"] == "sent"
+            and (
+                target_fingerprint is None
+                or candidate["fingerprint"] == target_fingerprint
+            )
+        )
+        if should_archive:
+            archive = sent_directory / f"{candidate['id']}-{time.strftime('%Y%m%d-%H%M%S')}.json"
             _atomic_write_json(archive, {
                 "version": 1,
                 "item": {
-                    "id": item["id"],
-                    "message": item["message"],
-                    "attachments": [str(path) for path in item["attachments"]],
+                    "id": candidate["id"],
+                    "message": candidate["message"],
+                    "attachments": [str(path) for path in candidate["attachments"]],
                     "state": "sent",
                 },
             })
         else:
-            remaining.append(item)
+            remaining.append(candidate)
     queue["items"] = remaining
     if remaining:
         save_queue(queue)
