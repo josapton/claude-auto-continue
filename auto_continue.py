@@ -341,6 +341,10 @@ def has_usage_limit_notice(text):
     )
 
 
+def is_try_again_control(text):
+    return text.casefold().strip() in {"try again", "coba lagi"}
+
+
 def load_queue(path):
     queue = queue_engine.load_queue(path)
     item = queue_engine.first_pending(queue)
@@ -866,6 +870,11 @@ def main():
         help="Minta mengetik SEND sebelum mengirim antrean.",
     )
     parser.add_argument("--status", action="store_true", help="Tampilkan status antrean lalu keluar.")
+    parser.add_argument(
+        "--recover-queue",
+        action="store_true",
+        help="Pindahkan item sending/failed kembali ke pending setelah memastikan tidak ada duplikasi.",
+    )
     parser.add_argument("--log-file", type=Path, help="Tulis log lokal ke path ini.")
     parser.add_argument("--notify", action="store_true", help="Tampilkan notifikasi desktop saat antrean dikirim/gagal.")
     parser.add_argument("--inspect", action="store_true", help="Tampilkan metadata kontrol aman tanpa mengirim.")
@@ -887,6 +896,14 @@ def main():
     if args.status:
         queue = queue_engine.load_queue(args.queue_file)
         print(queue_engine.status(queue))
+        return 0
+    if args.recover_queue:
+        queue = queue_engine.load_queue(args.queue_file)
+        recovered = queue_engine.recover_unresolved(queue)
+        print(
+            f"Pemulihan antrean: {recovered} item dipindahkan ke pending. "
+            "Lanjutkan hanya setelah memastikan pesan belum dikirim."
+        )
         return 0
     try:
         while True:

@@ -108,6 +108,30 @@ class QueueEngineTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unique"):
                 queue_engine.load_queue(path)
 
+    def test_recover_unresolved_resets_only_sending_and_failed(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "pending.json"
+            path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "items": [
+                        {"id": "sending", "message": "A", "attachments": [], "state": "sending"},
+                        {"id": "failed", "message": "B", "attachments": [], "state": "failed"},
+                        {"id": "pending", "message": "C", "attachments": [], "state": "pending"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            queue = queue_engine.load_queue(path)
+            recovered = queue_engine.recover_unresolved(queue)
+            restored = queue_engine.load_queue(path)
+
+            self.assertEqual(recovered, 2)
+            self.assertEqual(
+                [item["state"] for item in restored["items"]],
+                ["pending", "pending", "pending"],
+            )
+
     def test_status_counts_queue_states(self):
         queue = {
             "items": [
