@@ -396,7 +396,7 @@ def archive_queue(queue):
             "The queued message was sent, but the queue manifest changed and was left in place."
         )
     queue_engine.mark_sent(current, current_item)
-    queue_engine.archive_sent(current)
+    queue_engine.archive_sent(current, current_item)
     print("Queued input archived to 'queue/sent/'.")
 
 
@@ -948,7 +948,7 @@ def main():
                     if action == "continue":
                         print(f"Tombol Continue diklik pada {time.strftime('%Y-%m-%d %H:%M:%S')}.")
                     else:
-                        archive_queue(queue)
+                        archive_queue(action_queue)
                         print("Pesan antrean dikirim sebagai pesan baru; Continue tidak diklik.")
                         write_log(args.log_file, "QUEUE_SENT")
                         if args.notify:

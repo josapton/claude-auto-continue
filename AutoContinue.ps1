@@ -259,24 +259,50 @@ function Get-QueuedInput {
 
     $itemsProperty = $queue.PSObject.Properties['items']
     $item = $queue
+    $itemIndex = 0
     if ($null -ne $itemsProperty -and $null -ne $itemsProperty.Value) {
         if ($queue.version -ne 1) {
             throw "Only queue schema version 1 is supported."
         }
-        $pendingItems = @($itemsProperty.Value | Where-Object {
-            $_.state -eq 'pending' -or $null -eq $_.state
-        })
+        $seenIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($candidate in @($itemsProperty.Value)) {
+            $idProperty = $candidate.PSObject.Properties['id']
+            if ($null -ne $idProperty -and -not [string]::IsNullOrWhiteSpace([string] $idProperty.Value)) {
+                if (-not $seenIds.Add([string] $idProperty.Value)) {
+                    throw "Queue item IDs must be unique."
+                }
+            }
+        }
+        $pendingItems = @(
+            for ($index = 0; $index -lt $itemsProperty.Value.Count; $index++) {
+                $candidate = $itemsProperty.Value[$index]
+                $stateProperty = $candidate.PSObject.Properties['state']
+                $candidateState = if ($null -ne $stateProperty) { [string] $stateProperty.Value } else { 'pending' }
+                if ($candidateState -eq 'pending') {
+                    [pscustomobject]@{ Index = $index; Item = $candidate }
+                }
+            }
+        )
         if ($pendingItems.Count -eq 0) {
-            $unresolvedItems = @($itemsProperty.Value | Where-Object {
-                $_.state -eq 'sending' -or $_.state -eq 'failed'
-            })
+            $unresolvedItems = @(
+                for ($index = 0; $index -lt $itemsProperty.Value.Count; $index++) {
+                    $candidate = $itemsProperty.Value[$index]
+                    $stateProperty = $candidate.PSObject.Properties['state']
+                    $candidateState = if ($null -ne $stateProperty) { [string] $stateProperty.Value } else { 'pending' }
+                    if ($candidateState -in @('sending', 'failed')) {
+                        [pscustomobject]@{ Index = $index; Item = $candidate }
+                    }
+                }
+            )
             if ($unresolvedItems.Count -eq 0) {
                 return $null
             }
-            $item = $unresolvedItems[0]
+            $itemIndex = $unresolvedItems[0].Index
+            $item = $unresolvedItems[0].Item
         }
         else {
-            $item = $pendingItems[0]
+            $itemIndex = $pendingItems[0].Index
+            $item = $pendingItems[0].Item
         }
     }
 
@@ -331,6 +357,7 @@ function Get-QueuedInput {
         Path = (Resolve-Path -LiteralPath $Path).Path
         Queue = $queue
         Item = $item
+        ItemIndex = $itemIndex
         ItemId = if ($null -ne $item.PSObject.Properties['id']) { [string] $item.id } else { $null }
         State = if ($null -ne $item.PSObject.Properties['state']) { [string] $item.state } else { 'pending' }
         Message = $message
@@ -746,7 +773,13 @@ function Archive-QueueFile {
             item = $Queue.Item
         }
         $archivePayload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $archivePath -Encoding UTF8
-        $remaining = @($queueObject.items | Where-Object { $_.id -ne $Queue.ItemId })
+        $remaining = @(
+            for ($index = 0; $index -lt $queueObject.items.Count; $index++) {
+                if ($index -ne $Queue.ItemIndex) {
+                    $queueObject.items[$index]
+                }
+            }
+        )
         if ($remaining.Count -gt 0) {
             $queueObject.items = $remaining
             $queueObject | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $Queue.Path -Encoding UTF8
@@ -890,14 +923,27 @@ function Invoke-AutoContinueCheck {
                         }
                     }
 
+                    $latestQueue = Get-QueuedInput -Path $QueuePath
+                    if ($null -eq $latestQueue -or $latestQueue.Fingerprint -ne $queue.Fingerprint) {
+                        Write-Host 'Queued follow-up changed after confirmation; it will not be sent.'
+                        return [pscustomobject]@{
+                            WindowFound = $true
+                            NoticePresent = $true
+                            Clicked = $false
+                            QueueSent = $false
+                            QueueDeclined = $true
+                            QueueFingerprint = $null
+                        }
+                    }
+
                     if ($PSCmdlet.ShouldProcess('Claude Desktop', 'Send the confirmed queued message and attachments as a new message')) {
-                        Set-QueueItemState -Queue $queue -State 'sending'
+                        Set-QueueItemState -Queue $latestQueue -State 'sending'
                         try {
-                            Send-QueuedInput -Window $window -Queue $queue
-                            Archive-QueueFile -Queue $queue
+                            Send-QueuedInput -Window $window -Queue $latestQueue
+                            Archive-QueueFile -Queue $latestQueue
                         }
                         catch {
-                            Set-QueueItemState -Queue $queue -State 'failed' -ErrorMessage $_.Exception.Message
+                            Set-QueueItemState -Queue $latestQueue -State 'failed' -ErrorMessage $_.Exception.Message
                             Write-ProjectLog -Message "QUEUE_FAILED $($_.Exception.Message)"
                             Send-ProjectNotification -Message 'Queued follow-up failed'
                             throw

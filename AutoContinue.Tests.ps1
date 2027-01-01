@@ -65,4 +65,19 @@ Describe 'AutoContinue queue status' {
             throw 'Write-ProjectLog is defined more than once.'
         }
     }
+
+    It 'loads versioned items without a state property as pending' {
+        @{
+            version = 1
+            items = @(
+                @{ id = 'first'; message = 'First'; attachments = @() }
+            )
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $queuePath -Encoding UTF8
+
+        $output = & powershell.exe -NoProfile -File $scriptPath `
+            -QueueStatus -QueueFile $queuePath
+        if ($output -notcontains 'pending: 1') {
+            throw "Versioned item without state was not reported as pending: $($output -join ', ')"
+        }
+    }
 }
