@@ -316,16 +316,41 @@ function Set-QueueItemState {
     $queuePath = $Queue.Path
     $queueObject = $Queue.Queue
     $item = $Queue.Item
-    $item.state = $State
-    if ($State -eq 'sending') {
-        $item.attempt_id = [guid]::NewGuid().ToString('N')
-        $item.error = $null
-    }
-    elseif ($State -eq 'failed') {
-        $item.error = $ErrorMessage
+    if ($null -eq $item.PSObject.Properties['state']) {
+        $item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'state', $State))
     }
     else {
-        $item.error = $null
+        $item.state = $State
+    }
+    if ($State -eq 'sending') {
+        if ($null -eq $item.PSObject.Properties['attempt_id']) {
+            $item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'attempt_id', ([guid]::NewGuid().ToString('N'))))
+        }
+        else {
+            $item.attempt_id = [guid]::NewGuid().ToString('N')
+        }
+        if ($null -eq $item.PSObject.Properties['error']) {
+            $item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'error', $null))
+        }
+        else {
+            $item.error = $null
+        }
+    }
+    elseif ($State -eq 'failed') {
+        if ($null -eq $item.PSObject.Properties['error']) {
+            $item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'error', $ErrorMessage))
+        }
+        else {
+            $item.error = $ErrorMessage
+        }
+    }
+    else {
+        if ($null -eq $item.PSObject.Properties['error']) {
+            $item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'error', $null))
+        }
+        else {
+            $item.error = $null
+        }
     }
 
     $payload = if ($null -ne $queueObject.PSObject.Properties['items']) {
@@ -385,7 +410,11 @@ function Get-QueueStatus {
         @($queue)
     }
     foreach ($state in @('pending', 'sending', 'sent', 'failed')) {
-        $count = @($items | Where-Object { $_.state -eq $state -or ($state -eq 'pending' -and $null -eq $_.state) }).Count
+        $count = @($items | Where-Object {
+            $stateProperty = $_.PSObject.Properties['state']
+            $itemState = if ($null -ne $stateProperty) { [string] $stateProperty.Value } else { 'pending' }
+            $itemState -eq $state
+        }).Count
         Write-Host ("{0}: {1}" -f $state, $count)
     }
 }
@@ -700,8 +729,18 @@ function Archive-QueueFile {
     $archivePath = Join-Path $sentDirectory $archiveName
     $queueObject = $Queue.Queue
     if ($null -ne $queueObject.PSObject.Properties['items']) {
-        $Queue.Item.state = 'sent'
-        $Queue.Item.error = $null
+        if ($null -eq $Queue.Item.PSObject.Properties['state']) {
+            $Queue.Item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'state', 'sent'))
+        }
+        else {
+            $Queue.Item.state = 'sent'
+        }
+        if ($null -eq $Queue.Item.PSObject.Properties['error']) {
+            $Queue.Item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'error', $null))
+        }
+        else {
+            $Queue.Item.error = $null
+        }
         $archivePayload = [pscustomobject]@{
             version = 1
             item = $Queue.Item

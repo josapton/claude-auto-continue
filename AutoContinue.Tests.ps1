@@ -34,4 +34,17 @@ Describe 'AutoContinue queue status' {
             throw "Missing queue status was not reported: $($output -join ', ')"
         }
     }
+
+    It 'reports a legacy queue item as pending' {
+        @{
+            message = 'Legacy instruction'
+            attachments = @()
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $queuePath -Encoding UTF8
+
+        $output = & powershell.exe -NoProfile -File $scriptPath `
+            -QueueStatus -QueueFile $queuePath
+        if ($output -notcontains 'pending: 1') {
+            throw "Legacy queue item was not reported as pending: $($output -join ', ')"
+        }
+    }
 }
