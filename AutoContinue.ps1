@@ -24,6 +24,39 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
+function Write-ProjectLog {
+    param([string] $Message)
+
+    if ([string]::IsNullOrWhiteSpace($LogFile)) {
+        return
+    }
+    $directory = Split-Path -Parent $LogFile
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    Add-Content -LiteralPath $LogFile -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
+}
+
+function Send-ProjectNotification {
+    param([string] $Message)
+
+    if (-not $Notify) {
+        return
+    }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+        $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
+        $notifyIcon.Visible = $true
+        $notifyIcon.ShowBalloonTip(5000, 'Claude Auto Continue', $Message, 'Info')
+        Start-Sleep -Milliseconds 500
+        $notifyIcon.Dispose()
+    }
+    catch {
+        Write-Verbose "Desktop notification unavailable: $($_.Exception.Message)"
+    }
+}
+
 $script:Walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $script:ButtonCondition = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -368,39 +401,6 @@ function Get-QueueStatus {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         Write-Host 'Queue: no pending.json'
         return
-    }
-
-    function Write-ProjectLog {
-        param([string] $Message)
-
-        if ([string]::IsNullOrWhiteSpace($LogFile)) {
-            return
-        }
-        $directory = Split-Path -Parent $LogFile
-        if ($directory -and -not (Test-Path -LiteralPath $directory)) {
-            New-Item -ItemType Directory -Path $directory -Force | Out-Null
-        }
-        Add-Content -LiteralPath $LogFile -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
-    }
-
-    function Send-ProjectNotification {
-        param([string] $Message)
-
-        if (-not $Notify) {
-            return
-        }
-        try {
-            Add-Type -AssemblyName System.Windows.Forms
-            $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-            $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
-            $notifyIcon.Visible = $true
-            $notifyIcon.ShowBalloonTip(5000, 'Claude Auto Continue', $Message, 'Info')
-            Start-Sleep -Milliseconds 500
-            $notifyIcon.Dispose()
-        }
-        catch {
-            Write-Verbose "Desktop notification unavailable: $($_.Exception.Message)"
-        }
     }
     $queue = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $items = if ($null -ne $queue.PSObject.Properties['items']) {
