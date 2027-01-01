@@ -24,6 +24,22 @@ def _read_json(path):
 
 def _atomic_write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            lock_path.open("x", encoding="utf-8").close()
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 30:
+                    lock_path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Could not acquire queue lock '{lock_path}'.")
+            time.sleep(0.05)
+
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("w", encoding="utf-8") as handle:
@@ -35,6 +51,7 @@ def _atomic_write_json(path, value):
     finally:
         if temporary.exists():
             temporary.unlink()
+        lock_path.unlink(missing_ok=True)
 
 
 def _fingerprint(item):
@@ -228,3 +245,16 @@ def status(queue):
     for item in queue["items"]:
         counts[item["state"]] += 1
     return counts
+
+
+def recover_unresolved(queue):
+    recovered = 0
+    for item in queue["items"]:
+        if item["state"] in {"sending", "failed"}:
+            item["state"] = "pending"
+            item["attempt_id"] = None
+            item["error"] = None
+            recovered += 1
+    if recovered:
+        save_queue(queue)
+    return recovered

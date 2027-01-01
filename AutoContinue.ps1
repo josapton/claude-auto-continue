@@ -15,6 +15,8 @@ param(
 
     [switch] $Notify,
 
+    [switch] $RecoverQueue,
+
     [string] $QueueFile = (Join-Path $PSScriptRoot 'queue\pending.json')
 )
 
@@ -70,17 +72,30 @@ function Get-ClaudeWindows {
         [System.Windows.Automation.Condition]::TrueCondition
     )
 
+    $claudeWindows = @()
     foreach ($window in $windows) {
         try {
             $process = Get-Process -Id $window.Current.ProcessId -ErrorAction Stop
             if ($process.ProcessName -match '^Claude(?:-)?$') {
-                $window
+                $claudeWindows += $window
             }
         }
         catch {
             Write-Verbose "Could not inspect a Claude window: $($_.Exception.Message)"
         }
     }
+
+    if ($claudeWindows.Count -le 1) {
+        return $claudeWindows
+    }
+
+    $focusedWindows = @($claudeWindows | Where-Object { $_.Current.HasKeyboardFocus })
+    if ($focusedWindows.Count -eq 1) {
+        return $focusedWindows
+    }
+
+    Write-Verbose "Multiple Claude Desktop windows are open and no single focused window was identified."
+    return @()
 }
 
 function Test-UsageLimitText {
@@ -90,8 +105,19 @@ function Test-UsageLimitText {
     return (
         ($value.Contains('paused') -and $value.Contains('usage')) -or
         $value.Contains('out of free messages') -or
+        $value.Contains('you are out of messages') -or
+        $value.Contains('you have reached') -or
         $value.Contains('penggunaan gratis') -or
         $value.Contains('pesan gratis')
+    )
+}
+
+function Test-TryAgainText {
+    param([string] $Text)
+
+    return ([string] $Text).Trim().ToLowerInvariant() -in @(
+        'try again',
+        'coba lagi'
     )
 }
 
@@ -155,6 +181,7 @@ function Show-ClaudeUiInspection {
     $displayed = 0
     $safeNames = @(
         'Continue',
+        'Try again',
         'Send',
         'Send message',
         'Files',
@@ -374,6 +401,10 @@ function Set-QueueItemState {
     )
 
     $queuePath = $Queue.Path
+    $onDiskQueue = Get-QueuedInput -Path $queuePath
+    if ($null -eq $onDiskQueue -or $onDiskQueue.Fingerprint -ne $Queue.Fingerprint) {
+        throw 'Queue manifest changed before its delivery state could be persisted.'
+    }
     $queueObject = $Queue.Queue
     $item = $Queue.Item
     if ($null -eq $item.PSObject.Properties['state']) {
@@ -420,6 +451,72 @@ function Set-QueueItemState {
         $item
     }
     $payload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $queuePath -Encoding UTF8
+}
+
+function Recover-QueueItemStates {
+    param([string] $Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Write-Host 'Queue: no pending.json'
+        return
+    }
+
+    try {
+        $queue = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    }
+    catch {
+        throw "Could not read the queue file '$Path' as JSON: $($_.Exception.Message)"
+    }
+
+    $itemsProperty = $queue.PSObject.Properties['items']
+    $recovered = 0
+    if ($null -ne $itemsProperty -and $null -ne $itemsProperty.Value) {
+        if ($queue.version -ne 1) {
+            throw "Only queue schema version 1 is supported."
+        }
+        foreach ($item in @($queue.items)) {
+            $stateProperty = $item.PSObject.Properties['state']
+            $state = if ($null -ne $stateProperty) { [string] $stateProperty.Value } else { 'pending' }
+            if ($state -in @('sending', 'failed')) {
+                if ($null -eq $stateProperty) {
+                    $item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'state', 'pending'))
+                }
+                else {
+                    $item.state = 'pending'
+                }
+                if ($null -eq $item.PSObject.Properties['error']) {
+                    $item.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'error', $null))
+                }
+                else {
+                    $item.error = $null
+                }
+                $recovered++
+            }
+        }
+        $queue | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $Path -Encoding UTF8
+    }
+    else {
+        $stateProperty = $queue.PSObject.Properties['state']
+        $state = if ($null -ne $stateProperty) { [string] $stateProperty.Value } else { 'pending' }
+        if ($state -in @('sending', 'failed')) {
+            if ($null -eq $stateProperty) {
+                $queue.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'state', 'pending'))
+            }
+            else {
+                $queue.state = 'pending'
+            }
+            if ($null -eq $queue.PSObject.Properties['error']) {
+                $queue.PSObject.Properties.Add((New-Object 'PSNoteProperty' 'error', $null))
+            }
+            else {
+                $queue.error = $null
+            }
+            $recovered++
+            $queue | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $Path -Encoding UTF8
+        }
+    }
+
+    Write-Host "Queue recovery: $recovered item(s) moved to pending."
 }
 
 function Get-QueueStatus {
@@ -745,6 +842,11 @@ function Send-QueuedInput {
 function Archive-QueueFile {
     param([pscustomobject] $Queue)
 
+    $onDiskQueue = Get-QueuedInput -Path $Queue.Path
+    if ($null -eq $onDiskQueue -or $onDiskQueue.Fingerprint -ne $Queue.Fingerprint) {
+        throw 'The queued message was sent, but the queue manifest changed and was left in place.'
+    }
+    $Queue = $onDiskQueue
     $queueDirectory = Split-Path -Parent $Queue.Path
     $sentDirectory = Join-Path $queueDirectory 'sent'
     if (-not (Test-Path -LiteralPath $sentDirectory -PathType Container)) {
@@ -830,8 +932,15 @@ function Find-ContinueButtonForStatus {
             )
             $matches = @(
                 foreach ($button in $buttons) {
-                    if ($button.Current.Name -eq 'Continue') {
-                        $button
+                    $name = [string] $button.Current.Name
+                    $automationId = [string] $button.Current.AutomationId
+                    $stableNameMatch = (
+                        $automationId.Trim().ToLowerInvariant() -match '(^|[-_])continue($|[-_])'
+                    )
+                    if (($name.Trim().ToLowerInvariant() -eq 'continue') -or $stableNameMatch) {
+                        if (-not (Test-TryAgainText -Text $name)) {
+                            $button
+                        }
                     }
                 }
             )
@@ -1009,6 +1118,12 @@ function Invoke-AutoContinueCheck {
         QueueDeclined = $false
         QueueFingerprint = $null
     }
+}
+
+if ($RecoverQueue) {
+    Write-Warning 'Recovery is manual. Only continue if delivery is known not to have occurred.'
+    Recover-QueueItemStates -Path $QueueFile
+    exit 0
 }
 
 if ($QueueStatus) {

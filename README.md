@@ -39,6 +39,13 @@ Queued follow-ups are sent automatically by default; no `SEND` input is needed:
 ```
 
 The script displays the queued message and attachment paths, but does not wait for terminal input. If you want manual approval, add `-RequireQueueConfirmation`. This restores the `SEND` prompt. Use `-Once` for one check, or combine `-WhatIf` with `-RequireQueueConfirmation` to preview without sending.
+To explicitly recover unresolved `sending` or `failed` items after manually verifying that Claude did not receive them, run:
+
+```powershell
+.\AutoContinue.ps1 -RecoverQueue
+```
+
+Recovery is deliberately manual. It never guesses whether a partially completed delivery occurred.
 
 ### Queue a follow-up message or files
 
@@ -112,6 +119,7 @@ python3 auto_continue.py --interval 60
 python3 auto_continue.py --require-queue-confirmation
 python3 auto_continue.py --status
 python3 auto_continue.py --inspect
+python3 auto_continue.py --recover-queue
 ```
 
 - `--once`: perform one check and exit.
@@ -122,6 +130,7 @@ python3 auto_continue.py --inspect
 - `--require-queue-confirmation`: require typing `SEND` before sending a queue; this is optional because automatic sending is the default.
 - `--status`: print queue state counts and exit.
 - `--inspect`: print only allowlisted accessibility control names and roles.
+- `--recover-queue`: reset unresolved `sending` or `failed` items to `pending` after manual verification that they were not delivered.
 - `--log-file PATH`: append timestamped, redacted log events.
 - `--notify`: show a desktop notification after queue delivery or failure.
 
@@ -188,6 +197,8 @@ Autostart requires an interactive graphical desktop session. Sleep, lock, and sc
 
 - Claude Desktop must remain open. A locked session, sleeping computer, or UI changes may prevent the script from checking or clicking.
 - The script only clicks a matching, enabled **Continue** button. If the button is disabled or multiple candidates are found, it will not click.
+- **Try again** is detected as an allowlisted UI control name, but is intentionally not treated as a usage-limit Continue notice and is not clicked automatically.
+- Multiple Claude Desktop windows are handled safely: Windows prefers a single focused Claude window, Linux/macOS stop on ambiguous ready windows, and Continue discovery requires a unique enabled match.
 - On Windows, PowerShell syntax and UI inspection have been verified. Actual queued message/file submission has not been tested end-to-end.
 - Python queue parsing and state behavior have unit tests. The macOS and Linux accessibility and message/file submission flows have not been tested on their native operating systems.
 

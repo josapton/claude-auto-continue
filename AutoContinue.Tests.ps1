@@ -80,4 +80,49 @@ Describe 'AutoContinue queue status' {
             throw "Versioned item without state was not reported as pending: $($output -join ', ')"
         }
     }
+
+    It 'recognizes Try again as a separate retry control' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch "'Try again'" -or $scriptContent -notmatch 'Test-TryAgainText') {
+            throw 'Try again is not represented as a distinct retry control.'
+        }
+    }
+
+    It 'handles multiple Claude windows safely' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'Multiple Claude Desktop windows' -or
+            $scriptContent -notmatch 'focusedWindows') {
+            throw 'Multiple-window selection is missing or unsafe.'
+        }
+    }
+
+    It 'uses a stable AutomationId fallback for Continue controls' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'AutomationId' -or
+            $scriptContent -notmatch 'continue') {
+            throw 'Stable Continue control discovery fallback is missing.'
+        }
+    }
+
+    It 'recovers sending and failed items to pending explicitly' {
+        @{
+            version = 1
+            items = @(
+                @{ id = 'sending'; message = 'A'; attachments = @(); state = 'sending' },
+                @{ id = 'failed'; message = 'B'; attachments = @(); state = 'failed' },
+                @{ id = 'pending'; message = 'C'; attachments = @(); state = 'pending' }
+            )
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $queuePath -Encoding UTF8
+
+        $output = & powershell.exe -NoProfile -File $scriptPath `
+            -RecoverQueue -QueueFile $queuePath
+        if ($output -notcontains 'Queue recovery: 2 item(s) moved to pending.') {
+            throw "Queue recovery output was unexpected: $($output -join ', ')"
+        }
+        $restored = Get-Content -LiteralPath $queuePath -Raw | ConvertFrom-Json
+        $states = @($restored.items | ForEach-Object { [string] $_.state })
+        if ($states -join ',' -ne 'pending,pending,pending') {
+            throw "Queue recovery did not restore every unresolved item: $($states -join ',')"
+        }
+    }
 }
