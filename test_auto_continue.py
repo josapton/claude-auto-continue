@@ -17,6 +17,11 @@ class FakeAccessible:
 
 
 class QueueTests(unittest.TestCase):
+    def test_linux_accessibility_import_is_optional(self):
+        source = Path(auto_continue.__file__).read_text(encoding="utf-8")
+        self.assertIn('importlib.import_module("pyatspi")', source)
+        self.assertNotIn("import pyatspi", source)
+
     def test_try_again_is_not_a_usage_limit_notice(self):
         self.assertTrue(auto_continue.is_try_again_control("Try again"))
         self.assertTrue(auto_continue.is_try_again_control("Coba lagi"))

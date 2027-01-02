@@ -2,6 +2,7 @@
 """Auto-continue Claude Desktop on macOS and Linux using native accessibility APIs."""
 
 import argparse
+import importlib
 import platform
 import subprocess
 import sys
@@ -535,8 +536,8 @@ def walk_accessible(root, verbose=False, limit=10000):
 
 def get_linux_accessibility(verbose=False):
     try:
-        import pyatspi
-    except ImportError as exc:
+        pyatspi = importlib.import_module("pyatspi")
+    except (ImportError, ModuleNotFoundError) as exc:
         raise RuntimeError(
             "Modul pyatspi belum tersedia. Debian/Ubuntu: "
             "sudo apt install python3-pyatspi gir1.2-atspi-2.0"
