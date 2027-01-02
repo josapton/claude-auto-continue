@@ -107,8 +107,33 @@ function Test-UsageLimitText {
         $value.Contains('out of free messages') -or
         $value.Contains('you are out of messages') -or
         $value.Contains('you have reached') -or
+        ($value.Contains('paused') -and $value.Contains('free usage')) -or
         $value.Contains('penggunaan gratis') -or
         $value.Contains('pesan gratis')
+    )
+}
+
+function Test-ActiveUsageLimitText {
+    param([string] $Text)
+
+    $value = ([string] $Text).ToLowerInvariant()
+    return (
+        ($value.Contains('returns at') -and $value.Contains('paused')) -or
+        ($value.Contains('free usage') -and $value.Contains('returns')) -or
+        ($value.Contains('free usage') -and $value.Contains('until')) -or
+        ($value.Contains('out of free messages') -and $value.Contains('until')) -or
+        ($value.Contains('usage limit') -and $value.Contains('resets'))
+    )
+}
+
+function Test-ResumeUsageText {
+    param([string] $Text)
+
+    $value = ([string] $Text).ToLowerInvariant()
+    return (
+        ($value.Contains('free usage') -and $value.Contains('ran out')) -or
+        ($value.Contains('continue') -and $value.Contains('pick up where')) -or
+        ($value.Contains('paused') -and $value.Contains('pick up'))
     )
 }
 
@@ -124,7 +149,7 @@ function Test-TryAgainText {
 function Get-TryAgainElements {
     param([System.Windows.Automation.AutomationElement] $Window)
 
-    $matches = @(
+    $matchingButtons = @(
         foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
             try {
                 $current = $element.Current
@@ -137,7 +162,7 @@ function Get-TryAgainElements {
             }
         }
     )
-    return $matches
+    return $matchingButtons
 }
 
 function Get-StatusElements {
@@ -152,7 +177,8 @@ function Get-StatusElements {
         $visited++
 
         try {
-            if (Test-UsageLimitText -Text $element.Current.Name) {
+            if ((Test-UsageLimitText -Text $element.Current.Name) -or
+                (Test-ResumeUsageText -Text $element.Current.Name)) {
                 $element
             }
 
@@ -472,7 +498,7 @@ function Set-QueueItemState {
     $payload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $queuePath -Encoding UTF8
 }
 
-function Recover-QueueItemStates {
+function Reset-QueueItemStates {
     param([string] $Path)
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -571,7 +597,7 @@ function Find-ClaudeElement {
         [string] $ClassName
     )
 
-    $matches = @(
+    $matchingElements = @(
         foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
             try {
                 $current = $element.Current
@@ -597,7 +623,7 @@ function Find-ClaudeElement {
             }
         }
     )
-    return $matches
+    return $matchingElements
 }
 
 function Get-AccessiblePattern {
@@ -860,7 +886,7 @@ function Send-QueuedInput {
     Invoke-ClaudeControl -Element $sendButtons[0]
 }
 
-function Archive-QueueFile {
+function Save-QueueArchive {
     param([pscustomobject] $Queue)
 
     $onDiskQueue = Get-QueuedInput -Path $Queue.Path
@@ -954,20 +980,28 @@ function Find-ContinueButtonForStatus {
                 [System.Windows.Automation.TreeScope]::Descendants,
                 $script:ButtonCondition
             )
-            $matches = @(
+            $matchingButtons = @(
                 foreach ($button in $buttons) {
                     $name = [string] $button.Current.Name
                     $automationId = [string] $button.Current.AutomationId
+                    $normalizedAutomationId = $automationId.Trim().ToLowerInvariant()
                     $stableNameMatch = (
-                        $automationId.Trim().ToLowerInvariant() -match '(^|[-_])continue($|[-_])'
+                        $normalizedAutomationId -eq 'continue' -or
+                        $normalizedAutomationId -like 'continue-*' -or
+                        $normalizedAutomationId -like 'continue_*'
                     )
                     $normalizedName = $name.Trim().ToLowerInvariant()
-                    $variantMatch = $AllowVariants -and (
-                        $normalizedName -eq 'continue' -or
-                        $normalizedName.StartsWith('continue ') -or
-                        $normalizedName -in @('resume', 'continue then')
-                    )
-                    if (($normalizedName -eq 'continue') -or $stableNameMatch -or $variantMatch) {
+                    $variantMatch = $false
+                    if ($AllowVariants) {
+                        $variantMatch = (
+                            $normalizedName -eq 'continue' -or
+                            $normalizedName -like 'continue *' -or
+                            $normalizedName -in @('resume', 'continue then')
+                        )
+                    }
+                    $exactContinueMatch = $normalizedName -eq 'continue'
+                    $allowedAutomationMatch = $AllowVariants -and $stableNameMatch
+                    if ($exactContinueMatch -or $allowedAutomationMatch -or $variantMatch) {
                         if (-not (Test-TryAgainText -Text $name)) {
                             $button
                         }
@@ -975,9 +1009,9 @@ function Find-ContinueButtonForStatus {
                 }
             )
 
-            if ($matches.Count -gt 0) {
-                if ($matches.Count -eq 1 -and $matches[0].Current.IsEnabled) {
-                    return $matches[0]
+            if ($matchingButtons.Count -gt 0) {
+                if ($matchingButtons.Count -eq 1 -and $matchingButtons[0].Current.IsEnabled) {
+                    return $matchingButtons[0]
                 }
 
                 return $null
@@ -1020,6 +1054,14 @@ function Invoke-AutoContinueCheck {
     foreach ($window in $windows) {
         foreach ($status in @(Get-StatusElements -Window $window)) {
             $noticePresent = $true
+            $statusText = [string] $status.Current.Name
+            if (Test-ActiveUsageLimitText -Text $statusText) {
+                Write-Host "Active usage-limit pause detected; no Continue or queue action until the limit resets. Checked at $(Get-Date -Format 'HH:mm:ss')."
+                continue
+            }
+            if (-not (Test-ResumeUsageText -Text $statusText)) {
+                continue
+            }
             if (-not $AllowClick) {
                 continue
             }
@@ -1081,7 +1123,7 @@ function Invoke-AutoContinueCheck {
                         Set-QueueItemState -Queue $latestQueue -State 'sending'
                         try {
                             Send-QueuedInput -Window $window -Queue $latestQueue
-                            Archive-QueueFile -Queue $latestQueue
+                            Save-QueueArchive -Queue $latestQueue
                         }
                         catch {
                             Set-QueueItemState -Queue $latestQueue -State 'failed' -ErrorMessage $_.Exception.Message
@@ -1114,10 +1156,7 @@ function Invoke-AutoContinueCheck {
 
                 $windowName = $window.Current.Name
                 if ($PSCmdlet.ShouldProcess($windowName, 'Click the enabled Continue button beside the usage-limit notice')) {
-                    $pattern = $button.GetCurrentPattern(
-                        [System.Windows.Automation.InvokePattern]::Pattern
-                    )
-                    $pattern.Invoke()
+                    Invoke-ClaudeControl -Element $button
                     Write-Host "Continue clicked in Claude at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')."
                     return [pscustomobject]@{
                         WindowFound = $true
@@ -1192,7 +1231,7 @@ function Invoke-AutoContinueCheck {
                     Set-QueueItemState -Queue $latestQueue -State 'sending'
                     try {
                         Send-QueuedInput -Window $window -Queue $latestQueue
-                        Archive-QueueFile -Queue $latestQueue
+                        Save-QueueArchive -Queue $latestQueue
                     }
                     catch {
                         Set-QueueItemState -Queue $latestQueue -State 'failed' -ErrorMessage $_.Exception.Message
@@ -1250,7 +1289,7 @@ function Invoke-AutoContinueCheck {
 
 if ($RecoverQueue) {
     Write-Warning 'Recovery is manual. Only continue if delivery is known not to have occurred.'
-    Recover-QueueItemStates -Path $QueueFile
+    Reset-QueueItemStates -Path $QueueFile
     exit 0
 }
 

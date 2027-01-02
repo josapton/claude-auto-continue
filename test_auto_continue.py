@@ -17,16 +17,33 @@ class FakeAccessible:
 
 
 class QueueTests(unittest.TestCase):
+    def test_linux_accessibility_import_is_optional(self):
+        source = Path(auto_continue.__file__).read_text(encoding="utf-8")
+        self.assertIn('importlib.import_module("pyatspi")', source)
+        self.assertNotIn("import pyatspi", source)
+
     def test_try_again_is_not_a_usage_limit_notice(self):
         self.assertTrue(auto_continue.is_try_again_control("Try again"))
         self.assertTrue(auto_continue.is_try_again_control("Coba lagi"))
         self.assertFalse(auto_continue.has_usage_limit_notice("Try again"))
         self.assertFalse(auto_continue.has_usage_limit_notice("This response didn't load"))
         self.assertTrue(auto_continue.has_usage_limit_notice("You are out of messages"))
+        self.assertTrue(auto_continue.has_usage_limit_notice(
+            "Paused when your free usage ran out. Continue to pick up where Claude stopped."
+        ))
         self.assertTrue(auto_continue.is_continue_control("Continue"))
         self.assertTrue(auto_continue.is_continue_control("Continue with Pro"))
         self.assertTrue(auto_continue.is_continue_control("Continue then"))
         self.assertFalse(auto_continue.is_continue_control("Try again"))
+        self.assertTrue(auto_continue.is_active_usage_limit_notice(
+            "Paused: Your free usage returns at 5:30 PM. Continue then."
+        ))
+        self.assertFalse(auto_continue.is_resume_usage_notice(
+            "Paused: Your free usage returns at 5:30 PM. Continue then."
+        ))
+        self.assertTrue(auto_continue.is_resume_usage_notice(
+            "Paused when your free usage ran out. Continue to pick up where Claude stopped."
+        ))
 
     def test_macos_and_linux_scripts_include_retry_readiness(self):
         mac_script = auto_continue.MACOS_SCRIPT

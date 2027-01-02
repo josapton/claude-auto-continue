@@ -88,6 +88,14 @@ Describe 'AutoContinue queue status' {
         }
     }
 
+    It 'uses the shared control activation fallback instead of direct unsupported patterns' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'Invoke-ClaudeControl -Element \$button' -or
+            $scriptContent -match '\$button\.GetCurrentPattern') {
+            throw 'Continue activation bypasses the safe Invoke-ClaudeControl fallback.'
+        }
+    }
+
     It 'handles multiple Claude windows safely' {
         $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
         if ($scriptContent -notmatch 'Multiple Claude Desktop windows' -or
@@ -107,7 +115,7 @@ Describe 'AutoContinue queue status' {
     It 'recognizes Continue with Pro only as a queue resume variant' {
         $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
         if ($scriptContent -notmatch 'Continue with Pro' -and
-            $scriptContent -notmatch 'normalizedName.StartsWith') {
+            $scriptContent -notmatch "normalizedName -like 'continue \*'") {
             throw 'Continue with Pro queue resume variant is missing.'
         }
         if ($scriptContent -notmatch 'AllowVariants') {
@@ -120,6 +128,17 @@ Describe 'AutoContinue queue status' {
         if ($scriptContent -notmatch 'Get-TryAgainElements' -or
             $scriptContent -notmatch 'retry readiness') {
             throw 'Try again readiness fallback is missing.'
+        }
+    }
+
+    It 'blocks active limit notices and allows resume notices' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'Test-ActiveUsageLimitText' -or
+            $scriptContent -notmatch 'Test-ResumeUsageText') {
+            throw 'Active-limit and resume-ready states are not distinguished.'
+        }
+        if ($scriptContent -notmatch 'Active usage-limit pause detected') {
+            throw 'Active limit handling is missing from UI discovery.'
         }
     }
 

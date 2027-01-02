@@ -2,6 +2,7 @@
 """Auto-continue Claude Desktop on macOS and Linux using native accessibility APIs."""
 
 import argparse
+import importlib
 import platform
 import subprocess
 import sys
@@ -22,6 +23,8 @@ on run
             repeat with currentWindow in windows
                 set windowElements to entire contents of currentWindow
                 set hasNotice to false
+                set activeLimit to false
+                set resumeReady to false
                 set continueButtons to {}
                 set retryButtons to {}
                 set retryButtons to {}
@@ -49,6 +52,26 @@ on run
                             (elementValue contains "you are out of messages") then
                             set hasNotice to true
                         end if
+                        if (elementName contains "returns at" or elementValue contains "returns at") and ¬
+                            (elementName contains "Paused" or elementValue contains "Paused") then
+                            set activeLimit to true
+                        end if
+                        if ((elementName contains "ran out" or elementValue contains "ran out") and ¬
+                            (elementName contains "free usage" or elementValue contains "free usage")) or ¬
+                            ((elementName contains "pick up" or elementValue contains "pick up") and ¬
+                            (elementName contains "Continue" or elementValue contains "Continue")) then
+                            set resumeReady to true
+                        end if
+                    end ignoring
+                    ignoring case
+                        if (elementName contains "returns at" or elementValue contains "returns at") and ¬
+                            (elementName contains "Paused" or elementValue contains "Paused") then
+                            set activeLimit to true
+                        end if
+                        if (elementName contains "ran out" or elementValue contains "ran out") and ¬
+                            (elementName contains "free usage" or elementValue contains "free usage") then
+                            set resumeReady to true
+                        end if
                     end ignoring
 
                     ignoring case
@@ -62,7 +85,9 @@ on run
                     end ignoring
                 end repeat
 
-                if hasNotice then
+                if activeLimit then
+                    set foundNotice to true
+                else if hasNotice and resumeReady then
                     set foundNotice to true
                     if (count of continueButtons) is 1 then
                         set continueButton to item 1 of continueButtons
@@ -129,7 +154,10 @@ on run argv
             repeat with currentWindow in windows
                 set windowElements to entire contents of currentWindow
                 set hasNotice to false
+                set activeLimit to false
+                set resumeReady to false
                 set continueButtons to {}
+                set retryButtons to {}
                 repeat with currentElement in windowElements
                     set elementName to ""
                     set elementValue to ""
@@ -168,9 +196,11 @@ on run argv
 
                 set resumeControl to missing value
                 set resumeEnabled to false
-                if hasNotice and (count of continueButtons) is 1 then
+                if activeLimit then
+                    return "NOT_READY"
+                else if hasNotice and resumeReady and (count of continueButtons) is 1 then
                     set resumeControl to item 1 of continueButtons
-                else if (count of retryButtons) is 1 then
+                else if not hasNotice and (count of retryButtons) is 1 then
                     set resumeControl to item 1 of retryButtons
                 end if
 
@@ -380,6 +410,28 @@ def has_usage_limit_notice(text):
         or "out of free messages" in value
         or "you are out of messages" in value
         or "you have reached" in value
+        or ("paused" in value and "free usage" in value)
+        or ("free usage" in value and "ran out" in value)
+        or ("continue" in value and "pick up where" in value)
+    )
+
+
+def is_active_usage_limit_notice(text):
+    value = text.casefold()
+    return (
+        ("returns at" in value and "paused" in value)
+        or ("free usage" in value and "returns" in value)
+        or ("free usage" in value and "until" in value)
+        or ("usage limit" in value and "resets" in value)
+    )
+
+
+def is_resume_usage_notice(text):
+    value = text.casefold()
+    return (
+        ("free usage" in value and "ran out" in value)
+        or ("continue" in value and "pick up where" in value)
+        or ("paused" in value and "pick up" in value)
     )
 
 
@@ -532,8 +584,8 @@ def walk_accessible(root, verbose=False, limit=10000):
 
 def get_linux_accessibility(verbose=False):
     try:
-        import pyatspi
-    except ImportError as exc:
+        pyatspi = importlib.import_module("pyatspi")
+    except (ImportError, ModuleNotFoundError) as exc:
         raise RuntimeError(
             "Modul pyatspi belum tersedia. Debian/Ubuntu: "
             "sudo apt install python3-pyatspi gir1.2-atspi-2.0"
@@ -567,6 +619,8 @@ def find_linux_ready(verbose=False):
             elements = list(walk_accessible(window, verbose))
 
             notice_found = False
+            active_limit_found = False
+            resume_notice_found = False
             continue_buttons = []
             retry_buttons = []
             for element in elements:
@@ -575,6 +629,10 @@ def find_linux_ready(verbose=False):
                     role = element.getRoleName()
                     if has_usage_limit_notice(name):
                         notice_found = True
+                    if is_active_usage_limit_notice(name):
+                        active_limit_found = True
+                    if is_resume_usage_notice(name):
+                        resume_notice_found = True
                     if role == "push button" and is_continue_control(name):
                         continue_buttons.append(element)
                     if is_try_again_control(name):
@@ -585,7 +643,9 @@ def find_linux_ready(verbose=False):
 
             if notice_found:
                 found_notice = True
-                if len(continue_buttons) == 1:
+                if active_limit_found:
+                    continue
+                if resume_notice_found and len(continue_buttons) == 1:
                     button = continue_buttons[0]
                     try:
                         enabled = button.getState().contains(pyatspi.STATE_ENABLED)
