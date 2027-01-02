@@ -108,10 +108,32 @@ function Test-UsageLimitText {
         $value.Contains('you are out of messages') -or
         $value.Contains('you have reached') -or
         ($value.Contains('paused') -and $value.Contains('free usage')) -or
-        ($value.Contains('free usage') -and $value.Contains('ran out')) -or
-        ($value.Contains('continue') -and $value.Contains('pick up where')) -or
         $value.Contains('penggunaan gratis') -or
         $value.Contains('pesan gratis')
+    )
+}
+
+function Test-ActiveUsageLimitText {
+    param([string] $Text)
+
+    $value = ([string] $Text).ToLowerInvariant()
+    return (
+        ($value.Contains('returns at') -and $value.Contains('paused')) -or
+        ($value.Contains('free usage') -and $value.Contains('returns')) -or
+        ($value.Contains('free usage') -and $value.Contains('until')) -or
+        ($value.Contains('out of free messages') -and $value.Contains('until')) -or
+        ($value.Contains('usage limit') -and $value.Contains('resets'))
+    )
+}
+
+function Test-ResumeUsageText {
+    param([string] $Text)
+
+    $value = ([string] $Text).ToLowerInvariant()
+    return (
+        ($value.Contains('free usage') -and $value.Contains('ran out')) -or
+        ($value.Contains('continue') -and $value.Contains('pick up where')) -or
+        ($value.Contains('paused') -and $value.Contains('pick up'))
     )
 }
 
@@ -155,7 +177,8 @@ function Get-StatusElements {
         $visited++
 
         try {
-            if (Test-UsageLimitText -Text $element.Current.Name) {
+            if ((Test-UsageLimitText -Text $element.Current.Name) -or
+                (Test-ResumeUsageText -Text $element.Current.Name)) {
                 $element
             }
 
@@ -976,7 +999,9 @@ function Find-ContinueButtonForStatus {
                             $normalizedName -in @('resume', 'continue then')
                         )
                     }
-                    if (($normalizedName -eq 'continue') -or $stableNameMatch -or $variantMatch) {
+                    $exactContinueMatch = $normalizedName -eq 'continue'
+                    $allowedAutomationMatch = $AllowVariants -and $stableNameMatch
+                    if ($exactContinueMatch -or $allowedAutomationMatch -or $variantMatch) {
                         if (-not (Test-TryAgainText -Text $name)) {
                             $button
                         }
@@ -1029,6 +1054,14 @@ function Invoke-AutoContinueCheck {
     foreach ($window in $windows) {
         foreach ($status in @(Get-StatusElements -Window $window)) {
             $noticePresent = $true
+            $statusText = [string] $status.Current.Name
+            if (Test-ActiveUsageLimitText -Text $statusText) {
+                Write-Host "Active usage-limit pause detected; no Continue or queue action until the limit resets. Checked at $(Get-Date -Format 'HH:mm:ss')."
+                continue
+            }
+            if (-not (Test-ResumeUsageText -Text $statusText)) {
+                continue
+            }
             if (-not $AllowClick) {
                 continue
             }

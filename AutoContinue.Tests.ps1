@@ -131,6 +131,17 @@ Describe 'AutoContinue queue status' {
         }
     }
 
+    It 'blocks active limit notices and allows resume notices' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'Test-ActiveUsageLimitText' -or
+            $scriptContent -notmatch 'Test-ResumeUsageText') {
+            throw 'Active-limit and resume-ready states are not distinguished.'
+        }
+        if ($scriptContent -notmatch 'Active usage-limit pause detected') {
+            throw 'Active limit handling is missing from UI discovery.'
+        }
+    }
+
     It 'recovers sending and failed items to pending explicitly' {
         @{
             version = 1

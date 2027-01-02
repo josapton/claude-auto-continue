@@ -35,6 +35,15 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(auto_continue.is_continue_control("Continue with Pro"))
         self.assertTrue(auto_continue.is_continue_control("Continue then"))
         self.assertFalse(auto_continue.is_continue_control("Try again"))
+        self.assertTrue(auto_continue.is_active_usage_limit_notice(
+            "Paused: Your free usage returns at 5:30 PM. Continue then."
+        ))
+        self.assertFalse(auto_continue.is_resume_usage_notice(
+            "Paused: Your free usage returns at 5:30 PM. Continue then."
+        ))
+        self.assertTrue(auto_continue.is_resume_usage_notice(
+            "Paused when your free usage ran out. Continue to pick up where Claude stopped."
+        ))
 
     def test_macos_and_linux_scripts_include_retry_readiness(self):
         mac_script = auto_continue.MACOS_SCRIPT
