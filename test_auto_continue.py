@@ -23,6 +23,9 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(auto_continue.has_usage_limit_notice("Try again"))
         self.assertFalse(auto_continue.has_usage_limit_notice("This response didn't load"))
         self.assertTrue(auto_continue.has_usage_limit_notice("You are out of messages"))
+        self.assertTrue(auto_continue.has_usage_limit_notice(
+            "Paused when your free usage ran out. Continue to pick up where Claude stopped."
+        ))
         self.assertTrue(auto_continue.is_continue_control("Continue"))
         self.assertTrue(auto_continue.is_continue_control("Continue with Pro"))
         self.assertTrue(auto_continue.is_continue_control("Continue then"))

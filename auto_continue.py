@@ -380,6 +380,9 @@ def has_usage_limit_notice(text):
         or "out of free messages" in value
         or "you are out of messages" in value
         or "you have reached" in value
+        or ("paused" in value and "free usage" in value)
+        or ("free usage" in value and "ran out" in value)
+        or ("continue" in value and "pick up where" in value)
     )
 
 

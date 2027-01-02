@@ -107,6 +107,9 @@ function Test-UsageLimitText {
         $value.Contains('out of free messages') -or
         $value.Contains('you are out of messages') -or
         $value.Contains('you have reached') -or
+        ($value.Contains('paused') -and $value.Contains('free usage')) -or
+        ($value.Contains('free usage') -and $value.Contains('ran out')) -or
+        ($value.Contains('continue') -and $value.Contains('pick up where')) -or
         $value.Contains('penggunaan gratis') -or
         $value.Contains('pesan gratis')
     )
@@ -964,7 +967,7 @@ function Find-ContinueButtonForStatus {
                     $normalizedName = $name.Trim().ToLowerInvariant()
                     $variantMatch = $AllowVariants -and (
                         $normalizedName -eq 'continue' -or
-                        $normalizedName.StartsWith('continue ') -or
+                        $normalizedName -match '^continue\s+' -or
                         $normalizedName -in @('resume', 'continue then')
                     )
                     if (($normalizedName -eq 'continue') -or $stableNameMatch -or $variantMatch) {

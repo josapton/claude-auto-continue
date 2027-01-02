@@ -107,7 +107,7 @@ Describe 'AutoContinue queue status' {
     It 'recognizes Continue with Pro only as a queue resume variant' {
         $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
         if ($scriptContent -notmatch 'Continue with Pro' -and
-            $scriptContent -notmatch 'normalizedName.StartsWith') {
+            $scriptContent -notmatch "normalizedName -match") {
             throw 'Continue with Pro queue resume variant is missing.'
         }
         if ($scriptContent -notmatch 'AllowVariants') {
