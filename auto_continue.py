@@ -46,9 +46,12 @@ on run
                         end if
                     end ignoring
 
-                    if elementRole is "AXButton" and elementName is "Continue" then
-                        set end of continueButtons to currentElement
-                    end if
+                    ignoring case
+                        if elementRole is "AXButton" and ¬
+                            (elementName is "Continue" or elementName starts with "Continue ") then
+                            set end of continueButtons to currentElement
+                        end if
+                    end ignoring
                 end repeat
 
                 if hasNotice then
@@ -130,9 +133,13 @@ on run argv
                         end if
                     end ignoring
                     try
-                        if role of currentElement is "AXButton" and name of currentElement is "Continue" then
-                            set end of continueButtons to currentElement
-                        end if
+                        set retryName to name of currentElement as text
+                        ignoring case
+                            if role of currentElement is "AXButton" and ¬
+                                (retryName is "Continue" or retryName starts with "Continue ") then
+                                set end of continueButtons to currentElement
+                            end if
+                        end ignoring
                     end try
                 end repeat
 
@@ -350,6 +357,15 @@ def is_try_again_control(text):
     return text.casefold().strip() in {"try again", "coba lagi"}
 
 
+def is_continue_control(text):
+    normalized = text.casefold().strip()
+    return (
+        normalized == "continue"
+        or normalized.startswith("continue ")
+        or normalized in {"resume", "continue then"}
+    )
+
+
 def load_queue(path):
     queue = queue_engine.load_queue(path)
     item = queue_engine.first_pending(queue)
@@ -528,7 +544,7 @@ def find_linux_ready(verbose=False):
                     role = element.getRoleName()
                     if has_usage_limit_notice(name):
                         notice_found = True
-                    if role == "push button" and name == "Continue":
+                    if role == "push button" and is_continue_control(name):
                         continue_buttons.append(element)
                 except Exception as exc:
                     if verbose:

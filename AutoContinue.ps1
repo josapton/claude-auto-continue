@@ -921,7 +921,10 @@ function Confirm-QueuedInput {
 }
 
 function Find-ContinueButtonForStatus {
-    param([System.Windows.Automation.AutomationElement] $StatusElement)
+    param(
+        [System.Windows.Automation.AutomationElement] $StatusElement,
+        [switch] $AllowVariants
+    )
 
     $ancestor = $StatusElement
     for ($level = 0; $level -lt 8 -and $null -ne $ancestor; $level++) {
@@ -937,7 +940,13 @@ function Find-ContinueButtonForStatus {
                     $stableNameMatch = (
                         $automationId.Trim().ToLowerInvariant() -match '(^|[-_])continue($|[-_])'
                     )
-                    if (($name.Trim().ToLowerInvariant() -eq 'continue') -or $stableNameMatch) {
+                    $normalizedName = $name.Trim().ToLowerInvariant()
+                    $variantMatch = $AllowVariants -and (
+                        $normalizedName -eq 'continue' -or
+                        $normalizedName.StartsWith('continue ') -or
+                        $normalizedName -in @('resume', 'continue then')
+                    )
+                    if (($normalizedName -eq 'continue') -or $stableNameMatch -or $variantMatch) {
                         if (-not (Test-TryAgainText -Text $name)) {
                             $button
                         }
@@ -994,9 +1003,11 @@ function Invoke-AutoContinueCheck {
                 continue
             }
 
-            $button = Find-ContinueButtonForStatus -StatusElement $status
+            $queue = Get-QueuedInput -Path $QueuePath
+            $button = Find-ContinueButtonForStatus `
+                -StatusElement $status `
+                -AllowVariants ($null -ne $queue)
             if ($null -ne $button) {
-                $queue = Get-QueuedInput -Path $QueuePath
                 if ($null -ne $queue) {
                     if ($queue.State -in @('sending', 'failed')) {
                         Write-Host "Queued follow-up is '$($queue.State)' and will not be sent again until recovered."
