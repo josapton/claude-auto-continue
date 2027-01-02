@@ -127,7 +127,7 @@ function Test-TryAgainText {
 function Get-TryAgainElements {
     param([System.Windows.Automation.AutomationElement] $Window)
 
-    $matches = @(
+    $matchingButtons = @(
         foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
             try {
                 $current = $element.Current
@@ -140,7 +140,7 @@ function Get-TryAgainElements {
             }
         }
     )
-    return $matches
+    return $matchingButtons
 }
 
 function Get-StatusElements {
@@ -475,7 +475,7 @@ function Set-QueueItemState {
     $payload | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $queuePath -Encoding UTF8
 }
 
-function Recover-QueueItemStates {
+function Reset-QueueItemStates {
     param([string] $Path)
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -574,7 +574,7 @@ function Find-ClaudeElement {
         [string] $ClassName
     )
 
-    $matches = @(
+    $matchingElements = @(
         foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
             try {
                 $current = $element.Current
@@ -600,7 +600,7 @@ function Find-ClaudeElement {
             }
         }
     )
-    return $matches
+    return $matchingElements
 }
 
 function Get-AccessiblePattern {
@@ -863,7 +863,7 @@ function Send-QueuedInput {
     Invoke-ClaudeControl -Element $sendButtons[0]
 }
 
-function Archive-QueueFile {
+function Save-QueueArchive {
     param([pscustomobject] $Queue)
 
     $onDiskQueue = Get-QueuedInput -Path $Queue.Path
@@ -957,7 +957,7 @@ function Find-ContinueButtonForStatus {
                 [System.Windows.Automation.TreeScope]::Descendants,
                 $script:ButtonCondition
             )
-            $matches = @(
+            $matchingButtons = @(
                 foreach ($button in $buttons) {
                     $name = [string] $button.Current.Name
                     $automationId = [string] $button.Current.AutomationId
@@ -978,9 +978,9 @@ function Find-ContinueButtonForStatus {
                 }
             )
 
-            if ($matches.Count -gt 0) {
-                if ($matches.Count -eq 1 -and $matches[0].Current.IsEnabled) {
-                    return $matches[0]
+            if ($matchingButtons.Count -gt 0) {
+                if ($matchingButtons.Count -eq 1 -and $matchingButtons[0].Current.IsEnabled) {
+                    return $matchingButtons[0]
                 }
 
                 return $null
@@ -1084,7 +1084,7 @@ function Invoke-AutoContinueCheck {
                         Set-QueueItemState -Queue $latestQueue -State 'sending'
                         try {
                             Send-QueuedInput -Window $window -Queue $latestQueue
-                            Archive-QueueFile -Queue $latestQueue
+                            Save-QueueArchive -Queue $latestQueue
                         }
                         catch {
                             Set-QueueItemState -Queue $latestQueue -State 'failed' -ErrorMessage $_.Exception.Message
@@ -1195,7 +1195,7 @@ function Invoke-AutoContinueCheck {
                     Set-QueueItemState -Queue $latestQueue -State 'sending'
                     try {
                         Send-QueuedInput -Window $window -Queue $latestQueue
-                        Archive-QueueFile -Queue $latestQueue
+                        Save-QueueArchive -Queue $latestQueue
                     }
                     catch {
                         Set-QueueItemState -Queue $latestQueue -State 'failed' -ErrorMessage $_.Exception.Message
@@ -1253,7 +1253,7 @@ function Invoke-AutoContinueCheck {
 
 if ($RecoverQueue) {
     Write-Warning 'Recovery is manual. Only continue if delivery is known not to have occurred.'
-    Recover-QueueItemStates -Path $QueueFile
+    Reset-QueueItemStates -Path $QueueFile
     exit 0
 }
 
