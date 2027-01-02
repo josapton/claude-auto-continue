@@ -961,15 +961,21 @@ function Find-ContinueButtonForStatus {
                 foreach ($button in $buttons) {
                     $name = [string] $button.Current.Name
                     $automationId = [string] $button.Current.AutomationId
+                    $normalizedAutomationId = $automationId.Trim().ToLowerInvariant()
                     $stableNameMatch = (
-                        $automationId.Trim().ToLowerInvariant() -match '(^|[-_])continue($|[-_])'
+                        $normalizedAutomationId -eq 'continue' -or
+                        $normalizedAutomationId -like 'continue-*' -or
+                        $normalizedAutomationId -like 'continue_*'
                     )
                     $normalizedName = $name.Trim().ToLowerInvariant()
-                    $variantMatch = $AllowVariants -and (
-                        $normalizedName -eq 'continue' -or
-                        $normalizedName -match '^continue\s+' -or
-                        $normalizedName -in @('resume', 'continue then')
-                    )
+                    $variantMatch = $false
+                    if ($AllowVariants) {
+                        $variantMatch = (
+                            $normalizedName -eq 'continue' -or
+                            $normalizedName -like 'continue *' -or
+                            $normalizedName -in @('resume', 'continue then')
+                        )
+                    }
                     if (($normalizedName -eq 'continue') -or $stableNameMatch -or $variantMatch) {
                         if (-not (Test-TryAgainText -Text $name)) {
                             $button
@@ -1117,10 +1123,7 @@ function Invoke-AutoContinueCheck {
 
                 $windowName = $window.Current.Name
                 if ($PSCmdlet.ShouldProcess($windowName, 'Click the enabled Continue button beside the usage-limit notice')) {
-                    $pattern = $button.GetCurrentPattern(
-                        [System.Windows.Automation.InvokePattern]::Pattern
-                    )
-                    $pattern.Invoke()
+                    Invoke-ClaudeControl -Element $button
                     Write-Host "Continue clicked in Claude at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')."
                     return [pscustomobject]@{
                         WindowFound = $true
