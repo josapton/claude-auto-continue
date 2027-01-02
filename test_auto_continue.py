@@ -23,6 +23,18 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(auto_continue.has_usage_limit_notice("Try again"))
         self.assertFalse(auto_continue.has_usage_limit_notice("This response didn't load"))
         self.assertTrue(auto_continue.has_usage_limit_notice("You are out of messages"))
+        self.assertTrue(auto_continue.is_continue_control("Continue"))
+        self.assertTrue(auto_continue.is_continue_control("Continue with Pro"))
+        self.assertTrue(auto_continue.is_continue_control("Continue then"))
+        self.assertFalse(auto_continue.is_continue_control("Try again"))
+
+    def test_macos_and_linux_scripts_include_retry_readiness(self):
+        mac_script = auto_continue.MACOS_SCRIPT
+        linux_source = __import__("inspect").getsource(auto_continue.find_linux_ready)
+        action_script = auto_continue.MACOS_ACTION_SCRIPT
+        self.assertIn("retryButtons", mac_script)
+        self.assertIn("retryButtons", action_script)
+        self.assertIn("retry_buttons", linux_source)
 
     def test_load_queue_resolves_attachment_and_changes_fingerprint(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

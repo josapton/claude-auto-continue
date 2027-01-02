@@ -198,6 +198,7 @@ Autostart requires an interactive graphical desktop session. Sleep, lock, and sc
 - Claude Desktop must remain open. A locked session, sleeping computer, or UI changes may prevent the script from checking or clicking.
 - The script only clicks a matching, enabled **Continue** button. If the button is disabled or multiple candidates are found, it will not click.
 - **Try again** is detected as an allowlisted UI control name, but is intentionally not treated as a usage-limit Continue notice and is not clicked automatically.
+- **Continue with Pro**, **Resume**, and similar labeled Continue variants are accepted only as queue resume candidates. They are not clicked as the normal no-queue Continue action.
 - Multiple Claude Desktop windows are handled safely: Windows prefers a single focused Claude window, Linux/macOS stop on ambiguous ready windows, and Continue discovery requires a unique enabled match.
 - On Windows, PowerShell syntax and UI inspection have been verified. Actual queued message/file submission has not been tested end-to-end.
 - Python queue parsing and state behavior have unit tests. The macOS and Linux accessibility and message/file submission flows have not been tested on their native operating systems.

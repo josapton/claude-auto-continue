@@ -23,6 +23,9 @@ on run
                 set windowElements to entire contents of currentWindow
                 set hasNotice to false
                 set continueButtons to {}
+                set retryButtons to {}
+                set retryButtons to {}
+                set retryButtons to {}
                 repeat with currentElement in windowElements
                     set elementRole to ""
                     set elementName to ""
@@ -41,14 +44,22 @@ on run
                         if (elementName contains "Paused" and elementName contains "usage") or ¬
                             (elementValue contains "Paused" and elementValue contains "usage") or ¬
                             (elementName contains "out of free messages") or ¬
-                            (elementValue contains "out of free messages") then
+                            (elementValue contains "out of free messages") or ¬
+                            (elementName contains "you are out of messages") or ¬
+                            (elementValue contains "you are out of messages") then
                             set hasNotice to true
                         end if
                     end ignoring
 
-                    if elementRole is "AXButton" and elementName is "Continue" then
-                        set end of continueButtons to currentElement
-                    end if
+                    ignoring case
+                        if elementRole is "AXButton" and ¬
+                            (elementName is "Continue" or elementName starts with "Continue ") then
+                            set end of continueButtons to currentElement
+                        end if
+                        if (elementName is "Try again" or elementName is "Coba lagi") then
+                            set end of retryButtons to currentElement
+                        end if
+                    end ignoring
                 end repeat
 
                 if hasNotice then
@@ -61,6 +72,13 @@ on run
                             end if
                         end try
                     end if
+                else if (count of retryButtons) is 1 then
+                    set retryControl to item 1 of retryButtons
+                    try
+                        if enabled of retryControl then
+                            set readyWindows to readyWindows + 1
+                        end if
+                    end try
                 end if
             end repeat
 
@@ -125,28 +143,47 @@ on run argv
                         if (elementName contains "Paused" and elementName contains "usage") or ¬
                             (elementValue contains "Paused" and elementValue contains "usage") or ¬
                             (elementName contains "out of free messages") or ¬
-                            (elementValue contains "out of free messages") then
+                            (elementValue contains "out of free messages") or ¬
+                            (elementName contains "you are out of messages") or ¬
+                            (elementValue contains "you are out of messages") then
                             set hasNotice to true
                         end if
                     end ignoring
                     try
-                        if role of currentElement is "AXButton" and name of currentElement is "Continue" then
-                            set end of continueButtons to currentElement
-                        end if
+                        set retryName to name of currentElement as text
+                        ignoring case
+                            if role of currentElement is "AXButton" and ¬
+                                (retryName is "Continue" or retryName starts with "Continue ") then
+                                set end of continueButtons to currentElement
+                            end if
+                            if (retryName is "Try again" or retryName is "Coba lagi") and ¬
+                                (role of currentElement is "AXButton" or role of currentElement is "AXLink") then
+                                set end of retryButtons to currentElement
+                            else if (retryName is "Try again" or retryName is "Coba lagi") then
+                                set end of retryButtons to currentElement
+                            end if
+                        end ignoring
                     end try
                 end repeat
 
+                set resumeControl to missing value
+                set resumeEnabled to false
                 if hasNotice and (count of continueButtons) is 1 then
-                    set continueButton to item 1 of continueButtons
+                    set resumeControl to item 1 of continueButtons
+                else if (count of retryButtons) is 1 then
+                    set resumeControl to item 1 of retryButtons
+                end if
+
+                if resumeControl is not missing value then
                     set continueEnabled to false
                     try
-                        set continueEnabled to enabled of continueButton
+                        set continueEnabled to enabled of resumeControl
                     on error
-                        error "Could not verify whether Claude's Continue button is enabled."
+                        error "Could not verify whether Claude's resume control is enabled."
                     end try
                     if continueEnabled then
                         if actionName is "continue" then
-                            click continueButton
+                            click resumeControl
                             return "CLICKED"
                         end if
 
@@ -350,6 +387,15 @@ def is_try_again_control(text):
     return text.casefold().strip() in {"try again", "coba lagi"}
 
 
+def is_continue_control(text):
+    normalized = text.casefold().strip()
+    return (
+        normalized == "continue"
+        or normalized.startswith("continue ")
+        or normalized in {"resume", "continue then"}
+    )
+
+
 def load_queue(path):
     queue = queue_engine.load_queue(path)
     item = queue_engine.first_pending(queue)
@@ -522,14 +568,17 @@ def find_linux_ready(verbose=False):
 
             notice_found = False
             continue_buttons = []
+            retry_buttons = []
             for element in elements:
                 try:
                     name = element.name or ""
                     role = element.getRoleName()
                     if has_usage_limit_notice(name):
                         notice_found = True
-                    if role == "push button" and name == "Continue":
+                    if role == "push button" and is_continue_control(name):
                         continue_buttons.append(element)
+                    if is_try_again_control(name):
+                        retry_buttons.append(element)
                 except Exception as exc:
                     if verbose:
                         print(f"Verbose: tidak dapat membaca elemen Claude: {exc}", file=sys.stderr)
@@ -545,6 +594,15 @@ def find_linux_ready(verbose=False):
                     except Exception as exc:
                         if verbose:
                             print(f"Verbose: tidak dapat memeriksa tombol Continue: {exc}", file=sys.stderr)
+            elif len(retry_buttons) == 1:
+                button = retry_buttons[0]
+                try:
+                    enabled = button.getState().contains(pyatspi.STATE_ENABLED)
+                    if enabled:
+                        ready_candidates.append((window, elements, button))
+                except Exception as exc:
+                    if verbose:
+                        print(f"Verbose: tidak dapat memeriksa kontrol Try again: {exc}", file=sys.stderr)
 
     if len(ready_candidates) == 1:
         window, elements, button = ready_candidates[0]
