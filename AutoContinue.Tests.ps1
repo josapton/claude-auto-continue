@@ -115,6 +115,14 @@ Describe 'AutoContinue queue status' {
         }
     }
 
+    It 'checks Try again readiness after the usage-limit notice clears' {
+        $scriptContent = Get-Content -LiteralPath $scriptPath -Raw
+        if ($scriptContent -notmatch 'Get-TryAgainElements' -or
+            $scriptContent -notmatch 'retry readiness') {
+            throw 'Try again readiness fallback is missing.'
+        }
+    }
+
     It 'recovers sending and failed items to pending explicitly' {
         @{
             version = 1

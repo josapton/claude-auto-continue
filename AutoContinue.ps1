@@ -121,6 +121,25 @@ function Test-TryAgainText {
     )
 }
 
+function Get-TryAgainElements {
+    param([System.Windows.Automation.AutomationElement] $Window)
+
+    $matches = @(
+        foreach ($element in @(Get-ClaudeUiElements -Window $Window)) {
+            try {
+                $current = $element.Current
+                if ($current.IsEnabled -and (Test-TryAgainText -Text $current.Name)) {
+                    $element
+                }
+            }
+            catch {
+                Write-Verbose "Could not inspect a Try again control: $($_.Exception.Message)"
+            }
+        }
+    )
+    return $matches
+}
+
 function Get-StatusElements {
     param([System.Windows.Automation.AutomationElement] $Window)
 
@@ -607,10 +626,12 @@ function Invoke-ClaudeControl {
         return
     }
 
+    $controlName = [string] $Element.Current.Name
+    $isRetryControl = Test-TryAgainText -Text $controlName
     if ($Element.Current.ControlType -notin @(
         [System.Windows.Automation.ControlType]::Button,
         [System.Windows.Automation.ControlType]::MenuItem
-    )) {
+    ) -and -not $isRetryControl) {
         throw "Claude control '$($Element.Current.Name)' has no supported activation pattern."
     }
 
@@ -1106,6 +1127,102 @@ function Invoke-AutoContinueCheck {
                         QueueDeclined = $false
                         QueueFingerprint = $null
                     }
+                }
+            }
+        }
+    }
+
+    if (-not $noticePresent -and $AllowClick) {
+        foreach ($window in $windows) {
+            $retryElements = @(Get-TryAgainElements -Window $window)
+            if ($retryElements.Count -ne 1) {
+                continue
+            }
+
+            $retryElement = $retryElements[0]
+            $queue = Get-QueuedInput -Path $QueuePath
+            if ($null -ne $queue) {
+                if ($queue.State -in @('sending', 'failed')) {
+                    Write-Host "Queued follow-up is '$($queue.State)' and will not be sent again until recovered."
+                    return [pscustomobject]@{
+                        WindowFound = $true
+                        NoticePresent = $false
+                        Clicked = $false
+                        QueueSent = $false
+                        QueueDeclined = $false
+                        QueueFingerprint = $null
+                    }
+                }
+                if ($queue.Fingerprint -eq $DeclinedQueueFingerprint) {
+                    Write-Host 'Queued follow-up was not confirmed. Waiting without clicking Try again.'
+                    return [pscustomobject]@{
+                        WindowFound = $true
+                        NoticePresent = $false
+                        Clicked = $false
+                        QueueSent = $false
+                        QueueDeclined = $false
+                        QueueFingerprint = $queue.Fingerprint
+                    }
+                }
+                if (-not (Confirm-QueuedInput -Queue $queue -RequireConfirmation:$RequireQueueConfirmation)) {
+                    return [pscustomobject]@{
+                        WindowFound = $true
+                        NoticePresent = $false
+                        Clicked = $false
+                        QueueSent = $false
+                        QueueDeclined = $true
+                        QueueFingerprint = $queue.Fingerprint
+                    }
+                }
+
+                $latestQueue = Get-QueuedInput -Path $QueuePath
+                if ($null -eq $latestQueue -or $latestQueue.Fingerprint -ne $queue.Fingerprint) {
+                    Write-Host 'Queued follow-up changed after confirmation; it will not be sent.'
+                    return [pscustomobject]@{
+                        WindowFound = $true
+                        NoticePresent = $false
+                        Clicked = $false
+                        QueueSent = $false
+                        QueueDeclined = $true
+                        QueueFingerprint = $null
+                    }
+                }
+
+                if ($PSCmdlet.ShouldProcess('Claude Desktop', 'Send the confirmed queued message after usage-limit retry readiness')) {
+                    Set-QueueItemState -Queue $latestQueue -State 'sending'
+                    try {
+                        Send-QueuedInput -Window $window -Queue $latestQueue
+                        Archive-QueueFile -Queue $latestQueue
+                    }
+                    catch {
+                        Set-QueueItemState -Queue $latestQueue -State 'failed' -ErrorMessage $_.Exception.Message
+                        Write-ProjectLog -Message "QUEUE_FAILED $($_.Exception.Message)"
+                        Send-ProjectNotification -Message 'Queued follow-up failed'
+                        throw
+                    }
+                    Write-Host "Queued follow-up sent after retry readiness at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')."
+                    Write-ProjectLog -Message 'QUEUE_SENT'
+                    Send-ProjectNotification -Message 'Queued follow-up sent'
+                    return [pscustomobject]@{
+                        WindowFound = $true
+                        NoticePresent = $false
+                        Clicked = $false
+                        QueueSent = $true
+                        QueueDeclined = $false
+                        QueueFingerprint = $queue.Fingerprint
+                    }
+                }
+            }
+            elseif ($PSCmdlet.ShouldProcess($window.Current.Name, 'Activate the enabled Try again control after usage becomes available')) {
+                Invoke-ClaudeControl -Element $retryElement
+                Write-Host "Try again activated in Claude at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')."
+                return [pscustomobject]@{
+                    WindowFound = $true
+                    NoticePresent = $false
+                    Clicked = $true
+                    QueueSent = $false
+                    QueueDeclined = $false
+                    QueueFingerprint = $null
                 }
             }
         }
